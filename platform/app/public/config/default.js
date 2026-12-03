@@ -341,6 +341,13 @@ const AZURE_PACS_PREFER_COOKIE_AUTH = true;
 const MED_PACS_DICOMWEB_API_ROOT = getBuildEnv('MED_PACS_DICOMWEB_API_ROOT', '');
 // Legacy separate /wadouri path (JPEG WADO-URI). Raw DICOM WADO-URI uses MED_PACS_DICOMWEB_API_ROOT + query params.
 const MED_PACS_DICOMWEB_WADOURI_ROOT = getBuildEnv('MED_PACS_DICOMWEB_WADOURI_ROOT', '');
+/** Optional override for archived-study WADO-RS root (default: primary /api → /archive/api). */
+const MED_PACS_ARCHIVE_DICOMWEB_API_ROOT = getBuildEnv('MED_PACS_ARCHIVE_DICOMWEB_API_ROOT', '');
+/** Optional override for archived-study WADO-URI root (default: primary /wadouri → /archive/wadouri). */
+const MED_PACS_ARCHIVE_DICOMWEB_WADOURI_ROOT = getBuildEnv(
+  'MED_PACS_ARCHIVE_DICOMWEB_WADOURI_ROOT',
+  ''
+);
 
 let _cachedAzurePacsToken = null;
 
@@ -459,6 +466,9 @@ function getAzurePacsFrameRetrievalDataSources() {
         acceptHeader: opt.acceptHeader,
         isAzureDicomV2: true,
         azureToken: token,
+        onConfiguration: function (config, context) {
+          return applyMedPacsDicomWebRoots(config, context);
+        },
       },
     };
   });
@@ -816,6 +826,132 @@ function applyProxyAwareDicomWebRoots(config) {
   return config;
 }
 
+/**
+ * True when the viewer URL has archived=1 (RIS launch for Cool-storage studies).
+ * @param {URLSearchParams|{archived?: string}|null|undefined} query
+ */
+function isArchivedStudyFromUrl(query) {
+  const isArchivedFlag = value => {
+    const v = value == null ? '' : String(value).trim().toLowerCase();
+    return v === '1' || v === 'true' || v === 'yes';
+  };
+
+  if (query) {
+    if (typeof query.get === 'function') {
+      if (isArchivedFlag(query.get('archived'))) {
+        return true;
+      }
+    } else if (isArchivedFlag(query.archived)) {
+      return true;
+    }
+  }
+
+  if (typeof window !== 'undefined' && window.location) {
+    try {
+      const params = new URLSearchParams(window.location.search || '');
+      if (isArchivedFlag(params.get('archived'))) {
+        return true;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  return false;
+}
+
+/** Archive WADO-RS / QIDO-style retrieve root: {host}/archive/api */
+function getArchiveDicomWebApiRoot() {
+  const override = String(MED_PACS_ARCHIVE_DICOMWEB_API_ROOT || '').replace(/\/$/, '');
+  if (override) {
+    return override;
+  }
+  const primary = String(MED_PACS_DICOMWEB_API_ROOT || '').replace(/\/$/, '');
+  if (!primary) {
+    return '';
+  }
+  if (/\/api$/i.test(primary)) {
+    return primary.replace(/\/api$/i, '/archive/api');
+  }
+  return `${primary}/archive/api`;
+}
+
+/** Archive WADO-URI root: {host}/archive/wadouri */
+function getArchiveDicomWebWadoUriRoot() {
+  const override = String(MED_PACS_ARCHIVE_DICOMWEB_WADOURI_ROOT || '').replace(/\/$/, '');
+  if (override) {
+    return override;
+  }
+  const primaryUri = String(MED_PACS_DICOMWEB_WADOURI_ROOT || '').replace(/\/$/, '');
+  if (primaryUri && /\/wadouri$/i.test(primaryUri)) {
+    return primaryUri.replace(/\/wadouri$/i, '/archive/wadouri');
+  }
+  const archiveApi = getArchiveDicomWebApiRoot();
+  if (!archiveApi) {
+    return '';
+  }
+  if (/\/archive\/api$/i.test(archiveApi)) {
+    return archiveApi.replace(/\/archive\/api$/i, '/archive/wadouri');
+  }
+  return `${archiveApi}/wadouri`;
+}
+
+/**
+ * When archived=1: retrieve from Cool archive APIs (full DICOM only).
+ * QIDO stays on primary Hot /api (study/series index still in SQL).
+ * Forces wadouri so Lens does not call /frames (not stored in archive).
+ */
+function applyArchivedStudyDicomWebRoots(config, context) {
+  if (!config || !isArchivedStudyFromUrl(context && context.query)) {
+    return config;
+  }
+
+  const archiveApi = getArchiveDicomWebApiRoot();
+  const archiveWadoUri = getArchiveDicomWebWadoUriRoot();
+  if (!archiveApi) {
+    console.warn(
+      '[ArchiveStudy] archived=1 but MED_PACS_DICOMWEB_API_ROOT is empty; cannot rewrite WADO root.'
+    );
+    return config;
+  }
+
+  const primaryApi = String(MED_PACS_DICOMWEB_API_ROOT || '').replace(/\/$/, '');
+  // Keep study/series QIDO on primary Hot API when possible.
+  if (primaryApi && !usesViewerAccessProxy()) {
+    config.qidoRoot = primaryApi;
+  }
+
+  config.wadoRoot = archiveApi;
+  config.wadoUriRoot = archiveWadoUri || archiveApi;
+  config.imageRendering = 'wadouri';
+  config.thumbnailRendering = 'wadouri';
+  // Archived Cool storage is Med-PACS archive WADO, not Azure DICOM service.
+  config.isAzureDicomV2 = false;
+  // Do not request JPEG WADO-URI transform — archive has no image-jpeg blobs.
+  if (config.wadouriTransform) {
+    delete config.wadouriTransform;
+  }
+  if (config.instanceTransferSyntax && typeof config.instanceTransferSyntax === 'object') {
+    config.instanceTransferSyntax = Object.assign({}, config.instanceTransferSyntax, {
+      enabled: false,
+    });
+  }
+
+  console.log(
+    '[ArchiveStudy] archived=1 → wadoRoot=%s wadoUriRoot=%s imageRendering=wadouri (qidoRoot=%s)',
+    config.wadoRoot,
+    config.wadoUriRoot,
+    config.qidoRoot
+  );
+  return config;
+}
+
+/** Proxy roots first (share/demo), then archived Cool WADO rewrite when archived=1. */
+function applyMedPacsDicomWebRoots(config, context) {
+  config = applyProxyAwareDicomWebRoots(config);
+  return applyArchivedStudyDicomWebRoots(config, context);
+}
+
 // Auth helpers exposed to extensions (no secrets on window)
 if (typeof window !== 'undefined') {
   window.DEMO_STUDY_UID = DEMO_STUDY_UID;
@@ -837,6 +973,9 @@ if (typeof window !== 'undefined') {
   window.getShareLinkExpiryResult = getShareLinkExpiryResult;
   window.getShareLinkAccessToken = getShareLinkAccessToken;
   window.getShareLinkBasicToken = getShareLinkBasicToken;
+  window.isArchivedStudyFromUrl = isArchivedStudyFromUrl;
+  window.getArchiveDicomWebApiRoot = getArchiveDicomWebApiRoot;
+  window.getArchiveDicomWebWadoUriRoot = getArchiveDicomWebWadoUriRoot;
   window.applyProxyAwareDicomWebRoots = applyProxyAwareDicomWebRoots;
   if (PACS_INTEGRATION === 'azurepacs') {
     if (!AZURE_PACS_PREFER_COOKIE_AUTH && _cachedAzurePacsToken) {
@@ -1943,6 +2082,13 @@ async function syncDataSourcePreferenceFromApi() {
 }
 
 function getDefaultDataSourceName() {
+  // Archived Cool studies: prefer full-DICOM wadouri source (no frame blobs in archive).
+  if (isArchivedStudyFromUrl()) {
+    const archivedDefault = 'localviewer-application-dicom';
+    console.log(`Using archived-study default data source: ${archivedDefault}`);
+    return archivedDefault;
+  }
+
   const preferredDataSource = getPreferredDataSourceFormat();
   if (preferredDataSource) {
     const resolved = resolveDataSourceNameForIntegration(preferredDataSource);
@@ -2000,6 +2146,7 @@ function getClinicalDicomWebDataSources() {
           ],
           isAzureDicomV2: true,
           azureToken: token,
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         },
       },
       ...getAzurePacsFrameRetrievalDataSources(),
@@ -2029,6 +2176,7 @@ function getClinicalDicomWebDataSources() {
           acceptHeader: '*/*',
           isAzureDicomV2: true,
           azureToken: token,
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         },
       },
       {
@@ -2057,6 +2205,7 @@ function getClinicalDicomWebDataSources() {
           acceptHeader: '*/*',
           isAzureDicomV2: true,
           azureToken: token,
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         },
       },
       {
@@ -2085,6 +2234,7 @@ function getClinicalDicomWebDataSources() {
           acceptHeader: '*/*',
           isAzureDicomV2: true,
           azureToken: token,
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         },
       },
       {
@@ -2115,7 +2265,7 @@ function getClinicalDicomWebDataSources() {
           ],
           isAzureDicomV2: true,
           azureToken: token,
-          onConfiguration: config => applyProxyAwareDicomWebRoots(config),
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
           requestOptions: {},
         },
       },
@@ -2146,6 +2296,7 @@ function getClinicalDicomWebDataSources() {
           transform: url => url.replace('/pixeldata.mp4', '/rendered'),
         },
         omitQuotationForMultipartRequest: true,
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2174,6 +2325,7 @@ function getClinicalDicomWebDataSources() {
           url.replace('contentType=application/dicom', 'contentType=image/jpeg'),
         omitQuotationForMultipartRequest: true,
         acceptHeader: '*/*',
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2200,6 +2352,7 @@ function getClinicalDicomWebDataSources() {
         },
         omitQuotationForMultipartRequest: true,
         acceptHeader: '*/*',
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2226,6 +2379,7 @@ function getClinicalDicomWebDataSources() {
           transform: url => url.replace('/pixeldata.mp4', '/rendered'),
         },
         omitQuotationForMultipartRequest: true,
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2263,6 +2417,7 @@ function getClinicalDicomWebDataSources() {
           enabled: true,
           acceptType: 'application/dicom',
         },
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2288,7 +2443,7 @@ function getClinicalDicomWebDataSources() {
           transform: url => url.replace('/pixeldata.mp4', '/rendered'),
         },
         omitQuotationForMultipartRequest: true,
-        onConfiguration: config => applyProxyAwareDicomWebRoots(config),
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         requestOptions: {},
       },
     },
