@@ -50,6 +50,7 @@
     "install:yarn:frozen-lockfile": "yarn install --frozen-lockfile",
     "audit": "yarn audit || bun audit",
     "preinstall": "node preinstall.js",
+    "postinstall": "patch-package",
     "start": "yarn run dev",
     "test": "yarn run test:unit",
     "test:data": "git submodule update --init -f testdata",

@@ -2580,6 +2580,9 @@ window.config = {
   localCachePerformance: {
     enabled: true,
     hosts: ['127.0.0.1:17890', 'localhost:17890'],
+    // JPEG Baseline color (e.g. US): decode with createImageBitmap instead of base64 data URLs
+    // (patches/@cornerstonejs+dicom-image-loader+4.9.1.patch). Cloud studies are not affected.
+    fastJpegColorDecode: true,
     maxNumRequests: {
       interaction: 8,
       thumbnail: 6,

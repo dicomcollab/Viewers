@@ -1,0 +1,98 @@
+diff --git a/node_modules/@cornerstonejs/dicom-image-loader/dist/esm/imageLoader/createImage.js b/node_modules/@cornerstonejs/dicom-image-loader/dist/esm/imageLoader/createImage.js
+index 4047395..9612ef1 100644
+--- a/node_modules/@cornerstonejs/dicom-image-loader/dist/esm/imageLoader/createImage.js
++++ b/node_modules/@cornerstonejs/dicom-image-loader/dist/esm/imageLoader/createImage.js
+@@ -42,7 +42,7 @@ function createImage(imageId, pixelData, transferSyntax, options = {}) {
+             delete imageFrame[key];
+         }
+     });
+-    const decodePromise = decodeImageFrame(imageFrame, transferSyntax, pixelData, canvas, options, decodeConfig);
++    const decodePromise = decodeImageFrame(imageFrame, transferSyntax, pixelData, canvas, options, decodeConfig, imageId);
+     const isColorImage = isColorImageFn(imageFrame.photometricInterpretation);
+     return new Promise((resolve, reject) => {
+         decodePromise.then(function (imageFrame) {
+diff --git a/node_modules/@cornerstonejs/dicom-image-loader/dist/esm/imageLoader/decodeImageFrame.js b/node_modules/@cornerstonejs/dicom-image-loader/dist/esm/imageLoader/decodeImageFrame.js
+index e7b3877..f44e331 100644
+--- a/node_modules/@cornerstonejs/dicom-image-loader/dist/esm/imageLoader/decodeImageFrame.js
++++ b/node_modules/@cornerstonejs/dicom-image-loader/dist/esm/imageLoader/decodeImageFrame.js
+@@ -1,5 +1,61 @@
+ import decodeJPEGBaseline8BitColor from './decodeJPEGBaseline8BitColor';
+ import { getWebWorkerManager } from '@cornerstonejs/core';
++import getMinMax from '../shared/getMinMax';
++// MedPacs Local Cache: studies served from this PC (http://127.0.0.1:17890) decode JPEG Baseline
++// color frames with createImageBitmap (browser decodes off the main thread, no base64 data URL).
++// Output is the same RGBA canvas pixels as decodeJPEGBaseline8BitColor. Cloud studies are unchanged.
++// Opt out: window.config.localCachePerformance.fastJpegColorDecode = false (or enabled = false).
++const MEDPACS_LOCAL_CACHE_DEFAULT_HOSTS = ['127.0.0.1:17890', 'localhost:17890'];
++function isMedPacsLocalCacheImageId(imageId) {
++    if (typeof imageId !== 'string' ||
++        typeof window === 'undefined' ||
++        typeof createImageBitmap !== 'function') {
++        return false;
++    }
++    const cfg = window.config && window.config.localCachePerformance;
++    if (cfg && (cfg.enabled === false || cfg.fastJpegColorDecode === false)) {
++        return false;
++    }
++    const hosts = cfg && Array.isArray(cfg.hosts) && cfg.hosts.length
++        ? cfg.hosts
++        : MEDPACS_LOCAL_CACHE_DEFAULT_HOSTS;
++    let host;
++    try {
++        host = new URL(imageId.replace(/^[a-z]+:(?=https?:)/i, '')).host.toLowerCase();
++    }
++    catch (e) {
++        return false;
++    }
++    return hosts.some((h) => String(h).toLowerCase() === host);
++}
++function decodeJPEGBaseline8BitColorFast(imageFrame, pixelData, canvas) {
++    const start = new Date().getTime();
++    return createImageBitmap(new Blob([pixelData], { type: 'image/jpeg' })).then((bitmap) => {
++        try {
++            canvas.height = bitmap.height;
++            canvas.width = bitmap.width;
++            imageFrame.rows = bitmap.height;
++            imageFrame.columns = bitmap.width;
++            const context = canvas.getContext('2d', { willReadFrequently: true });
++            context.drawImage(bitmap, 0, 0);
++            const imageData = context.getImageData(0, 0, bitmap.width, bitmap.height);
++            const end = new Date().getTime();
++            imageFrame.pixelData = new Uint8Array(imageData.data.buffer);
++            imageFrame.imageData = imageData;
++            imageFrame.decodeTimeInMS = end - start;
++            const minMax = getMinMax(imageFrame.pixelData);
++            imageFrame.smallestPixelValue = minMax.min;
++            imageFrame.largestPixelValue = minMax.max;
++            imageFrame.pixelDataLength = imageFrame.pixelData.length;
++            return imageFrame;
++        }
++        finally {
++            if (typeof bitmap.close === 'function') {
++                bitmap.close();
++            }
++        }
++    });
++}
+ function processDecodeTask(imageFrame, transferSyntax, pixelData, srcOptions, decodeConfig) {
+     const options = { ...srcOptions };
+     delete options.loader;
+@@ -20,7 +76,7 @@ function processDecodeTask(imageFrame, transferSyntax, pixelData, srcOptions, de
+         requestType: options?.requestType,
+     });
+ }
+-function decodeImageFrame(imageFrame, transferSyntax, pixelData, canvas, options = {}, decodeConfig) {
++function decodeImageFrame(imageFrame, transferSyntax, pixelData, canvas, options = {}, decodeConfig, imageId) {
+     switch (transferSyntax) {
+         case '1.2.840.10008.1.2':
+             return processDecodeTask(imageFrame, transferSyntax, pixelData, options, decodeConfig);
+@@ -35,6 +91,9 @@ function decodeImageFrame(imageFrame, transferSyntax, pixelData, canvas, options
+         case '1.2.840.10008.1.2.4.50':
+             if (imageFrame.bitsAllocated === 8 &&
+                 (imageFrame.samplesPerPixel === 3 || imageFrame.samplesPerPixel === 4)) {
++                if (isMedPacsLocalCacheImageId(imageId)) {
++                    return decodeJPEGBaseline8BitColorFast(imageFrame, pixelData, canvas).catch(() => decodeJPEGBaseline8BitColor(imageFrame, pixelData, canvas));
++                }
+                 return decodeJPEGBaseline8BitColor(imageFrame, pixelData, canvas);
+             }
+             return processDecodeTask(imageFrame, transferSyntax, pixelData, options, decodeConfig);
