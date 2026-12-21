@@ -2,16 +2,18 @@
 /** Public deployment settings only — never credentials. */
 (function (g) {
   g.__OHIF_BUILD_ENV__ = {
-  "MED_PACS_DICOMWEB_API_ROOT": "https://app-medpacs-dicomcloudapi-prod-hscphpfpacfuh9cn.eastus-01.azurewebsites.net/api",
-  "MED_PACS_DICOMWEB_WADOURI_ROOT": "https://app-medpacs-dicomcloudapi-prod-hscphpfpacfuh9cn.eastus-01.azurewebsites.net/wadouri",
-  "AZURE_DICOM_SERVICE_URL": "https://app-medpacs-dicomcloudapi-prod-hscphpfpacfuh9cn.eastus-01.azurewebsites.net",
+  "MED_PACS_DICOMWEB_API_ROOT": "https://app-medpacs-dicomcloudapi-dev-gagpajdea0d4dqbk.eastus-01.azurewebsites.net/api",
+  "MED_PACS_DICOMWEB_WADOURI_ROOT": "https://app-medpacs-dicomcloudapi-dev-gagpajdea0d4dqbk.eastus-01.azurewebsites.net/wadouri",
+  "MED_PACS_ARCHIVE_DICOMWEB_API_ROOT": "https://app-medpacs-dicomcloudapi-dev-gagpajdea0d4dqbk.eastus-01.azurewebsites.net/archive/api",
+  "MED_PACS_ARCHIVE_DICOMWEB_WADOURI_ROOT": "https://app-medpacs-dicomcloudapi-dev-gagpajdea0d4dqbk.eastus-01.azurewebsites.net/archive/wadouri",
+  "AZURE_DICOM_SERVICE_URL": "https://app-medpacs-dicomcloudapi-dev-gagpajdea0d4dqbk.eastus-01.azurewebsites.net",
   "RIS_DEV_PORTAL_ORIGIN": "http://localhost:5173",
-  "RIS_PROD_PORTAL_ORIGIN": "https://synapse.med-pacs.com",
+  "RIS_PROD_PORTAL_ORIGIN": "https://stage.synapse.med-pacs.com",
   "RIS_DEV_API_BASE": "http://localhost:5001",
-  "RIS_PROD_API_BASE": "https://app-medpacs-risapi-prod-ege0hthkbyfzfma3.eastus-01.azurewebsites.net",
+  "RIS_PROD_API_BASE": "https://app-medpacs-risapi-dev-ddbah7hbeyg2ejf0.eastus-01.azurewebsites.net",
   "DEMO_STUDY_UID": "2.25.244943942667588213817986409605978105180",
   "VIEWER_IS_DEV": "true",
-  "CSP_FRAME_ANCESTORS": "'self' https://synapse.med-pacs.com"
+  "CSP_FRAME_ANCESTORS": "'self' https://stage.synapse.med-pacs.com"
 };
 })(typeof window !== 'undefined' ? window : globalThis);
 // Viewer app config — no credentials or deployment URLs in this file (served as app-config.js).
@@ -262,6 +264,8 @@ function applyRisAuthSessionFromPostMessage(data) {
     data.preferences = {
       ...data.preferences,
       persistViewerLayout: coercePersistFlag(data.preferences.persistViewerLayout),
+      // Default false when RIS has not sent this flag yet (older RIS deploy).
+      showToolCursor: coercePersistFlag(data.preferences.showToolCursor),
     };
     _risPostMessageAuth.preferences = data.preferences;
     _preferencesCache = data.preferences;
@@ -279,9 +283,15 @@ function applyRisAuthSessionFromPostMessage(data) {
   persistRisAuthSessionToCookies(data);
   if (data.preferences && typeof data.preferences === 'object') {
     const persistOn = coercePersistFlag(data.preferences.persistViewerLayout);
+    const showToolCursorOn = coercePersistFlag(data.preferences.showToolCursor);
     data.preferences.persistViewerLayout = persistOn;
+    data.preferences.showToolCursor = showToolCursorOn;
     setUserPreferenceCookie('persistViewerLayout', persistOn);
-    mergePreferencesCache({ persistViewerLayout: persistOn });
+    setUserPreferenceCookie('showToolCursor', showToolCursorOn);
+    mergePreferencesCache({
+      persistViewerLayout: persistOn,
+      showToolCursor: showToolCursorOn,
+    });
     if (persistOn && data.preferences.viewerLayout) {
       setUserPreferenceCookie('viewerLayout', data.preferences.viewerLayout);
       mergePreferencesCache({ viewerLayout: data.preferences.viewerLayout });
@@ -349,6 +359,13 @@ const AZURE_PACS_PREFER_COOKIE_AUTH = true;
 const MED_PACS_DICOMWEB_API_ROOT = getBuildEnv('MED_PACS_DICOMWEB_API_ROOT', '');
 // Legacy separate /wadouri path (JPEG WADO-URI). Raw DICOM WADO-URI uses MED_PACS_DICOMWEB_API_ROOT + query params.
 const MED_PACS_DICOMWEB_WADOURI_ROOT = getBuildEnv('MED_PACS_DICOMWEB_WADOURI_ROOT', '');
+/** Optional override for archived-study WADO-RS root (default: primary /api → /archive/api). */
+const MED_PACS_ARCHIVE_DICOMWEB_API_ROOT = getBuildEnv('MED_PACS_ARCHIVE_DICOMWEB_API_ROOT', '');
+/** Optional override for archived-study WADO-URI root (default: primary /wadouri → /archive/wadouri). */
+const MED_PACS_ARCHIVE_DICOMWEB_WADOURI_ROOT = getBuildEnv(
+  'MED_PACS_ARCHIVE_DICOMWEB_WADOURI_ROOT',
+  ''
+);
 
 let _cachedAzurePacsToken = null;
 
@@ -467,6 +484,9 @@ function getAzurePacsFrameRetrievalDataSources() {
         acceptHeader: opt.acceptHeader,
         isAzureDicomV2: true,
         azureToken: token,
+        onConfiguration: function (config, context) {
+          return applyMedPacsDicomWebRoots(config, context);
+        },
       },
     };
   });
@@ -665,22 +685,31 @@ function getShortCodeFromUrl() {
 }
 
 // Cache for check-expiry to avoid multiple API calls (e.g. on load + initial layout events)
-var _shareLinkExpiryCache = { apiResponse: null, expiryState: null, shortCode: null, ts: 0 };
+var _shareLinkExpiryCache = { apiResponse: null, expiryState: null, cacheKey: null, ts: 0 };
 var SHARE_LINK_EXPIRY_CACHE_MS = 60000; // 1 minute - same shortCode reuses result
+
+function readShareAccessTokenFromLocation() {
+  if (typeof window === 'undefined' || !window.location) return '';
+  const urlParams = new URLSearchParams(window.location.search);
+  return (urlParams.get('accessToken') || urlParams.get('viewerAccessToken') || '').trim();
+}
 
 /**
  * Call RIS API to check if the share link (short code) is expired.
+ * Sends the viewer-share JWT when the URL has one so the API can set accessGranted.
  * Stores result in window._shareLinkExpiry for use by getAuthorizationHeader.
  * Uses a short-lived cache so the API is only called once per shortCode per minute.
  * @param {string} shortCode
- * @returns {Promise<{ error: boolean, data?: { isExpired: boolean, expiresAt?: string, studyInstanceUID?: string }, errorMessage?: string }>}
+ * @returns {Promise<{ error: boolean, data?: { isExpired: boolean, pinRequired?: boolean, accessGranted?: boolean, tokenChecked?: boolean }, errorMessage?: string }>}
  */
 async function checkShortCodeExpiry(shortCode) {
   if (!shortCode) return { error: true, errorMessage: 'No shortCode' };
 
+  const accessToken = readShareAccessTokenFromLocation();
+  const cacheKey = accessToken ? shortCode + ':with-token' : shortCode;
   const now = Date.now();
   if (
-    _shareLinkExpiryCache.shortCode === shortCode &&
+    _shareLinkExpiryCache.cacheKey === cacheKey &&
     _shareLinkExpiryCache.apiResponse != null &&
     now - _shareLinkExpiryCache.ts < SHARE_LINK_EXPIRY_CACHE_MS
   ) {
@@ -691,18 +720,37 @@ async function checkShortCodeExpiry(shortCode) {
   }
 
   const url = `${RIS_API_BASE}/api/v1/shorturl/check-expiry/${encodeURIComponent(shortCode)}`;
+
+  async function fetchExpiry(token) {
+    const headers = {};
+    if (token) {
+      headers.Authorization = 'Bearer ' + token;
+    }
+    const res = await fetch(url, Object.keys(headers).length ? { headers: headers } : undefined);
+    return res.json();
+  }
+
   try {
-    const res = await fetch(url);
-    const json = await res.json();
+    let json;
+    try {
+      json = await fetchExpiry(accessToken);
+    } catch (withTokenErr) {
+      if (!accessToken) {
+        throw withTokenErr;
+      }
+      json = await fetchExpiry('');
+    }
     const expiryState =
       json.error === false && json.data
         ? {
-            shortCode: json.data.shortCode,
+            shortCode: json.data.shortCode || shortCode,
             isExpired: json.data.isExpired,
             expiresAt: json.data.expiresAt,
             studyInstanceUID: json.data.studyInstanceUID,
             pinRequired: json.data.pinRequired,
-            viewerAccessToken: json.data.viewerAccessToken || null,
+            accessGranted: json.data.accessGranted === true,
+            tokenChecked: json.data.tokenChecked === true,
+            viewerAccessToken: json.data.viewerAccessToken || accessToken || null,
           }
         : { isExpired: true };
     if (typeof window !== 'undefined') {
@@ -714,7 +762,7 @@ async function checkShortCodeExpiry(shortCode) {
     _shareLinkExpiryCache = {
       apiResponse: json,
       expiryState: expiryState,
-      shortCode: shortCode,
+      cacheKey: cacheKey,
       ts: now,
     };
     return json;
@@ -727,7 +775,7 @@ async function checkShortCodeExpiry(shortCode) {
     _shareLinkExpiryCache = {
       apiResponse: apiResponse,
       expiryState: expiryState,
-      shortCode: shortCode,
+      cacheKey: cacheKey,
       ts: now,
     };
     return apiResponse;
@@ -796,6 +844,132 @@ function applyProxyAwareDicomWebRoots(config) {
   return config;
 }
 
+/**
+ * True when the viewer URL has archived=1 (RIS launch for Cool-storage studies).
+ * @param {URLSearchParams|{archived?: string}|null|undefined} query
+ */
+function isArchivedStudyFromUrl(query) {
+  const isArchivedFlag = value => {
+    const v = value == null ? '' : String(value).trim().toLowerCase();
+    return v === '1' || v === 'true' || v === 'yes';
+  };
+
+  if (query) {
+    if (typeof query.get === 'function') {
+      if (isArchivedFlag(query.get('archived'))) {
+        return true;
+      }
+    } else if (isArchivedFlag(query.archived)) {
+      return true;
+    }
+  }
+
+  if (typeof window !== 'undefined' && window.location) {
+    try {
+      const params = new URLSearchParams(window.location.search || '');
+      if (isArchivedFlag(params.get('archived'))) {
+        return true;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  return false;
+}
+
+/** Archive WADO-RS / QIDO-style retrieve root: {host}/archive/api */
+function getArchiveDicomWebApiRoot() {
+  const override = String(MED_PACS_ARCHIVE_DICOMWEB_API_ROOT || '').replace(/\/$/, '');
+  if (override) {
+    return override;
+  }
+  const primary = String(MED_PACS_DICOMWEB_API_ROOT || '').replace(/\/$/, '');
+  if (!primary) {
+    return '';
+  }
+  if (/\/api$/i.test(primary)) {
+    return primary.replace(/\/api$/i, '/archive/api');
+  }
+  return `${primary}/archive/api`;
+}
+
+/** Archive WADO-URI root: {host}/archive/wadouri */
+function getArchiveDicomWebWadoUriRoot() {
+  const override = String(MED_PACS_ARCHIVE_DICOMWEB_WADOURI_ROOT || '').replace(/\/$/, '');
+  if (override) {
+    return override;
+  }
+  const primaryUri = String(MED_PACS_DICOMWEB_WADOURI_ROOT || '').replace(/\/$/, '');
+  if (primaryUri && /\/wadouri$/i.test(primaryUri)) {
+    return primaryUri.replace(/\/wadouri$/i, '/archive/wadouri');
+  }
+  const archiveApi = getArchiveDicomWebApiRoot();
+  if (!archiveApi) {
+    return '';
+  }
+  if (/\/archive\/api$/i.test(archiveApi)) {
+    return archiveApi.replace(/\/archive\/api$/i, '/archive/wadouri');
+  }
+  return `${archiveApi}/wadouri`;
+}
+
+/**
+ * When archived=1: retrieve from Cool archive APIs (full DICOM only).
+ * QIDO stays on primary Hot /api (study/series index still in SQL).
+ * Forces wadouri so Lens does not call /frames (not stored in archive).
+ */
+function applyArchivedStudyDicomWebRoots(config, context) {
+  if (!config || !isArchivedStudyFromUrl(context && context.query)) {
+    return config;
+  }
+
+  const archiveApi = getArchiveDicomWebApiRoot();
+  const archiveWadoUri = getArchiveDicomWebWadoUriRoot();
+  if (!archiveApi) {
+    console.warn(
+      '[ArchiveStudy] archived=1 but MED_PACS_DICOMWEB_API_ROOT is empty; cannot rewrite WADO root.'
+    );
+    return config;
+  }
+
+  const primaryApi = String(MED_PACS_DICOMWEB_API_ROOT || '').replace(/\/$/, '');
+  // Keep study/series QIDO on primary Hot API when possible.
+  if (primaryApi && !usesViewerAccessProxy()) {
+    config.qidoRoot = primaryApi;
+  }
+
+  config.wadoRoot = archiveApi;
+  config.wadoUriRoot = archiveWadoUri || archiveApi;
+  config.imageRendering = 'wadouri';
+  config.thumbnailRendering = 'wadouri';
+  // Archived Cool storage is Med-PACS archive WADO, not Azure DICOM service.
+  config.isAzureDicomV2 = false;
+  // Do not request JPEG WADO-URI transform — archive has no image-jpeg blobs.
+  if (config.wadouriTransform) {
+    delete config.wadouriTransform;
+  }
+  if (config.instanceTransferSyntax && typeof config.instanceTransferSyntax === 'object') {
+    config.instanceTransferSyntax = Object.assign({}, config.instanceTransferSyntax, {
+      enabled: false,
+    });
+  }
+
+  console.log(
+    '[ArchiveStudy] archived=1 → wadoRoot=%s wadoUriRoot=%s imageRendering=wadouri (qidoRoot=%s)',
+    config.wadoRoot,
+    config.wadoUriRoot,
+    config.qidoRoot
+  );
+  return config;
+}
+
+/** Proxy roots first (share/demo), then archived Cool WADO rewrite when archived=1. */
+function applyMedPacsDicomWebRoots(config, context) {
+  config = applyProxyAwareDicomWebRoots(config);
+  return applyArchivedStudyDicomWebRoots(config, context);
+}
+
 // Auth helpers exposed to extensions (no secrets on window)
 if (typeof window !== 'undefined') {
   window.DEMO_STUDY_UID = DEMO_STUDY_UID;
@@ -817,6 +991,9 @@ if (typeof window !== 'undefined') {
   window.getShareLinkExpiryResult = getShareLinkExpiryResult;
   window.getShareLinkAccessToken = getShareLinkAccessToken;
   window.getShareLinkBasicToken = getShareLinkBasicToken;
+  window.isArchivedStudyFromUrl = isArchivedStudyFromUrl;
+  window.getArchiveDicomWebApiRoot = getArchiveDicomWebApiRoot;
+  window.getArchiveDicomWebWadoUriRoot = getArchiveDicomWebWadoUriRoot;
   window.applyProxyAwareDicomWebRoots = applyProxyAwareDicomWebRoots;
   if (PACS_INTEGRATION === 'azurepacs') {
     if (!AZURE_PACS_PREFER_COOKIE_AUTH && _cachedAzurePacsToken) {
@@ -1278,6 +1455,9 @@ function getPreferencesFromCookies() {
   if (raw.persistViewerLayout != null) {
     prefs.persistViewerLayout = coercePersistFlag(parseCookieValue(raw.persistViewerLayout));
   }
+  if (raw.showToolCursor != null) {
+    prefs.showToolCursor = coercePersistFlag(parseCookieValue(raw.showToolCursor));
+  }
   if (raw.tools != null) {
     try {
       let parsed = typeof raw.tools === 'string' ? JSON.parse(raw.tools) : raw.tools;
@@ -1316,6 +1496,8 @@ function getPreferencesFromCookies() {
     (prefs.viewerLayout && Object.keys(prefs.viewerLayout).length > 0) ||
     prefs.persistViewerLayout === true ||
     prefs.persistViewerLayout === false ||
+    prefs.showToolCursor === true ||
+    prefs.showToolCursor === false ||
     prefs.windowLevelPresets != null ||
     prefs.dataSourceFormat != null;
   const cookiePrefs = hasAny ? prefs : null;
@@ -1323,6 +1505,10 @@ function getPreferencesFromCookies() {
     const persistFromCookie =
       cookiePrefs && cookiePrefs.persistViewerLayout != null
         ? coercePersistFlag(cookiePrefs.persistViewerLayout)
+        : null;
+    const showToolCursorFromCookie =
+      cookiePrefs && cookiePrefs.showToolCursor != null
+        ? coercePersistFlag(cookiePrefs.showToolCursor)
         : null;
     return {
       ...fromPostMessage,
@@ -1332,7 +1518,16 @@ function getPreferencesFromCookies() {
         persistFromCookie !== null
           ? persistFromCookie
           : coercePersistFlag(fromPostMessage.persistViewerLayout),
+      // Older RIS / missing flag → false so tool-icon cursor stays off by default.
+      showToolCursor:
+        showToolCursorFromCookie !== null
+          ? showToolCursorFromCookie
+          : coercePersistFlag(fromPostMessage.showToolCursor),
     };
+  }
+  // Prefer explicit false when other prefs exist but showToolCursor cookie is absent.
+  if (cookiePrefs && cookiePrefs.showToolCursor == null) {
+    cookiePrefs.showToolCursor = false;
   }
   return cookiePrefs;
 }
@@ -1905,6 +2100,13 @@ async function syncDataSourcePreferenceFromApi() {
 }
 
 function getDefaultDataSourceName() {
+  // Archived Cool studies: prefer full-DICOM wadouri source (no frame blobs in archive).
+  if (isArchivedStudyFromUrl()) {
+    const archivedDefault = 'localviewer-application-dicom';
+    console.log(`Using archived-study default data source: ${archivedDefault}`);
+    return archivedDefault;
+  }
+
   const preferredDataSource = getPreferredDataSourceFormat();
   if (preferredDataSource) {
     const resolved = resolveDataSourceNameForIntegration(preferredDataSource);
@@ -1962,6 +2164,7 @@ function getClinicalDicomWebDataSources() {
           ],
           isAzureDicomV2: true,
           azureToken: token,
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         },
       },
       ...getAzurePacsFrameRetrievalDataSources(),
@@ -1991,6 +2194,7 @@ function getClinicalDicomWebDataSources() {
           acceptHeader: '*/*',
           isAzureDicomV2: true,
           azureToken: token,
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         },
       },
       {
@@ -2019,6 +2223,7 @@ function getClinicalDicomWebDataSources() {
           acceptHeader: '*/*',
           isAzureDicomV2: true,
           azureToken: token,
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         },
       },
       {
@@ -2047,6 +2252,7 @@ function getClinicalDicomWebDataSources() {
           acceptHeader: '*/*',
           isAzureDicomV2: true,
           azureToken: token,
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         },
       },
       {
@@ -2077,7 +2283,7 @@ function getClinicalDicomWebDataSources() {
           ],
           isAzureDicomV2: true,
           azureToken: token,
-          onConfiguration: config => applyProxyAwareDicomWebRoots(config),
+          onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
           requestOptions: {},
         },
       },
@@ -2108,6 +2314,7 @@ function getClinicalDicomWebDataSources() {
           transform: url => url.replace('/pixeldata.mp4', '/rendered'),
         },
         omitQuotationForMultipartRequest: true,
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2136,6 +2343,7 @@ function getClinicalDicomWebDataSources() {
           url.replace('contentType=application/dicom', 'contentType=image/jpeg'),
         omitQuotationForMultipartRequest: true,
         acceptHeader: '*/*',
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2162,6 +2370,7 @@ function getClinicalDicomWebDataSources() {
         },
         omitQuotationForMultipartRequest: true,
         acceptHeader: '*/*',
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2188,6 +2397,7 @@ function getClinicalDicomWebDataSources() {
           transform: url => url.replace('/pixeldata.mp4', '/rendered'),
         },
         omitQuotationForMultipartRequest: true,
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2225,6 +2435,7 @@ function getClinicalDicomWebDataSources() {
           enabled: true,
           acceptType: 'application/dicom',
         },
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
     {
@@ -2250,7 +2461,7 @@ function getClinicalDicomWebDataSources() {
           transform: url => url.replace('/pixeldata.mp4', '/rendered'),
         },
         omitQuotationForMultipartRequest: true,
-        onConfiguration: config => applyProxyAwareDicomWebRoots(config),
+        onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
         requestOptions: {},
       },
     },
@@ -2272,16 +2483,19 @@ window.config = {
   createReportAppBaseUrl: isDev ? RIS_DEV_PORTAL_ORIGIN : undefined,
   createReportAppBaseUrlProduction: `${RIS_PORTAL_ORIGIN}`, // optional; default = new URL(risWorklistUrl).origin
   // RIS redirects (see platform/core risEnvironmentDefaults for build-time defaults)
-  redirectRootToRis: false,
-  redirectToRisOn401: false,
+  redirectRootToRis: true,
+  redirectToRisOn401: true,
   // Optional: override targets (else risWorklistUrl + built-in fallbacks)
   // risRootRedirectUrl: `${RIS_PORTAL_ORIGIN}/worklist`,
   // risAuthRedirectUrl: `${RIS_PORTAL_ORIGIN}/login`,
+
   risWorklistUrl: `${RIS_PORTAL_ORIGIN}/worklist`,
   /** “← Report” → POST viewDicomImg, then Synapse `/createreport/{dicomData._id}/{studyUID}?tempId=`. */
   risReportUseViewDicomApi: true,
   risApiBase: RIS_API_BASE,
   keyImagesUploadUrl: `${RIS_API_BASE}/api/v1/key-images-user/upload`,
+  // Med-PACS DICOM API (same as RIS VITE_REACT_APP_DICOM_API); "Download Study" uses its /vault/download endpoints.
+  dicomApiRoot: MED_PACS_DICOMWEB_API_ROOT,
   // JWT session auth via cookie (see getKeyImagesAuthHeader) — no Basic credentials in client config.
   // risReportUrl: `${RIS_PORTAL_ORIGIN}/report`,
   // some windows systems have issues with more than 3 web workers
@@ -2333,17 +2547,70 @@ window.config = {
   dicomFileCacheMaxSizeMB: 512,
   studyPrefetcher: {
     enabled: true,
+    // Concurrent prefetch requests, including ones still running from before a page change.
     maxNumPrefetchRequests: 3,
-    maxImagesPerDisplaySetToPrefetch: 30, // Cap prefetch per series to reduce API calls (e.g. 464-instance series)
+    // Look-ahead: the next 4 display sets (one 2×2 page) after the active one…
+    displaySetsCount: 4,
+    // …first 30 frames each (enough to show it and start its cine). "Download study" loads
+    // these first for every display set, then the remaining frames.
+    maxImagesPerDisplaySetToPrefetch: 30,
+    // true: look-ahead covers every display set of the study (still first frames only).
     prefetchAllSeries: false,
+    // Prefetched frames may use at most this share of the decoded-image cache, so a
+    // study larger than memory is not downloaded only to be evicted again.
+    maxCacheFraction: 0.5,
   },
-  // Every running request holds its whole response in memory (an original-syntax request
-  // downloads the full instance), and the browser serves at most 6 per host over HTTP/1.1,
-  // so higher numbers only queue more downloads in memory ahead of the frames on screen.
+  // US cine. waitForFrames false: play on at the clip FPS; a frame not downloaded yet shows
+  // empty and appears on a later loop. true: start (and resume after running dry) only on
+  // decoded frames, about startSeconds of playback, between minStartFrames and maxStartFrames.
+  cineBuffer: {
+    waitForFrames: false,
+    startSeconds: 0.75,
+    minStartFrames: 8,
+    maxStartFrames: 30,
+    resumeFraction: 0.5,
+  },
+  // In-order US clip downloads. Kept at/under HTTP/1.1's ~6 connections per host so
+  // original-DICOM frames do not queue large bodies ahead of the frames on screen.
+  // Raise only when DevTools > Network > Protocol shows "h2".
+  usClipBuffer: {
+    maxInFlightPerClip: 3,
+    maxInFlightTotal: 6,
+  },
+  // While viewports wait for their first image (page change, study open), prefetch pauses
+  // and clips download one frame each; capped so a stuck tile cannot block them for good.
+  viewportDemand: {
+    maxInitialPhaseMs: 6000,
+  },
+  // Browser HTTP/1.1 ≈ 6 connections per host; original-DICOM responses are large.
+  // Higher numbers only buffer more downloads in memory ahead of on-screen frames.
   maxNumRequests: {
-    interaction: 24,
-    thumbnail: 8,
-    prefetch: 8,
+    interaction: 8,
+    thumbnail: 4,
+    prefetch: 2,
+  },
+  /**
+   * Studies opened from MedPacsLocalCache (dicomjson ?url=http://127.0.0.1:17890/...).
+   * Files are on this PC, so load the whole study in the background instead of one
+   * 2×2 page. Cloud studies keep the values above. enabled: false = same as cloud.
+   * maxCacheFraction keeps prefetch inside half of the decoded-image cache.
+   */
+  localCachePerformance: {
+    enabled: true,
+    hosts: ['127.0.0.1:17890', 'localhost:17890'],
+    maxNumRequests: {
+      interaction: 8,
+      thumbnail: 6,
+      prefetch: 6,
+    },
+    studyPrefetcher: {
+      maxNumPrefetchRequests: 6,
+      prefetchAllSeries: true,
+      maxImagesPerDisplaySetToPrefetch: 0,
+      maxCacheFraction: 0.5,
+      maxPrefetchWhenActiveLoading: 4,
+      maxPrefetchWhilePlaying: 4,
+    },
   },
   showErrorDetails: 'dev', // 'always' | 'dev' (no full-screen overlay in production) | 'production'
   // When PACS rejects the requested format (HTTP 406/415, e.g. US rejecting image/jpeg), prompt a

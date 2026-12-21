@@ -1,6 +1,10 @@
 import { useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAppConfig } from '@state';
+import {
+  buildLocalDicomJsonViewerPath,
+  probeLocalCacheReady,
+} from '../utils/localCacheProbe';
 
 const MESSAGE_SOURCE_RIS = 'DICOMRIS';
 const MESSAGE_SOURCE_VIEWER = 'DICOMRIS_VIEWER';
@@ -204,7 +208,28 @@ export default function RisPostMessageBridge() {
         navigateRef.current(to, { replace: true });
       };
 
-      if (fullUrl) {
+      // Prefer MedPacsLocalCache when the study is Ready on this PC (fail-open to cloud).
+      const firstUid =
+        studyUids?.split(',')[0]?.trim() ||
+        (fullUrl
+          ? (() => {
+              try {
+                const u = new URL(fullUrl, window.location.href);
+                const raw =
+                  u.searchParams.get('StudyInstanceUIDs') ||
+                  u.searchParams.get('StudyInstanceUID') ||
+                  '';
+                return raw.split(/[,;]/)[0]?.trim() || null;
+              } catch {
+                return null;
+              }
+            })()
+          : null);
+
+      const openCloudFromFullUrl = () => {
+        if (!fullUrl) {
+          return;
+        }
         const parsed = sameOriginPathFromFullUrl(fullUrl, routerBasename);
         if (parsed && 'path' in parsed) {
           go(parsed.path);
@@ -214,20 +239,49 @@ export default function RisPostMessageBridge() {
           const fallback = fullUrl.startsWith('/') ? fullUrl : `/${fullUrl}`;
           go(fallback);
         }
+      };
+
+      if (fullUrl || studyUids) {
+        void (async () => {
+          if (firstUid) {
+            const local = await probeLocalCacheReady(firstUid);
+            if (local.ready) {
+              const resolvedMode =
+                (mode && mode.trim()) ||
+                (() => {
+                  try {
+                    if (!fullUrl) return 'viewer';
+                    const u = new URL(fullUrl, window.location.href);
+                    const parts = u.pathname.split('/').filter(Boolean);
+                    return parts[0] || 'viewer';
+                  } catch {
+                    return 'viewer';
+                  }
+                })();
+              go(buildLocalDicomJsonViewerPath(resolvedMode, firstUid));
+              return;
+            }
+          }
+
+          if (fullUrl) {
+            openCloudFromFullUrl();
+            return;
+          }
+
+          if (!studyUids) {
+            console.warn('[RisPostMessageBridge] LOAD_STUDY missing StudyInstanceUIDs and fullUrl');
+            return;
+          }
+          if (!mode) {
+            console.warn('[RisPostMessageBridge] LOAD_STUDY without fullUrl requires mode');
+            return;
+          }
+          go(buildModePath(mode, dataSource, studyUids));
+        })();
         return;
       }
 
-      if (!studyUids) {
-        console.warn('[RisPostMessageBridge] LOAD_STUDY missing StudyInstanceUIDs and fullUrl');
-        return;
-      }
-
-      if (!mode) {
-        console.warn('[RisPostMessageBridge] LOAD_STUDY without fullUrl requires mode');
-        return;
-      }
-
-      go(buildModePath(mode, dataSource, studyUids));
+      console.warn('[RisPostMessageBridge] LOAD_STUDY missing StudyInstanceUIDs and fullUrl');
     };
 
     window.addEventListener('message', handler);

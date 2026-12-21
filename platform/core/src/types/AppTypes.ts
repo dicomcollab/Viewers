@@ -199,6 +199,13 @@ declare global {
         maxStartFrames?: number;
         resumeFraction?: number;
       };
+      /** Overrides used only while a MedPacsLocalCache dicomjson study is open. */
+      localCachePerformance?: {
+        enabled?: boolean;
+        hosts?: string[];
+        maxNumRequests?: Partial<Record<'interaction' | 'thumbnail' | 'prefetch' | 'compute', number>>;
+        studyPrefetcher?: Record<string, unknown>;
+      };
       /** US clip download concurrency (requests sent outside the Cornerstone pool). */
       usClipBuffer?: {
         maxInFlightPerClip?: number;

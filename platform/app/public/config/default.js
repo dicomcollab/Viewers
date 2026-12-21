@@ -2571,6 +2571,29 @@ window.config = {
     thumbnail: 4,
     prefetch: 2,
   },
+  /**
+   * Studies opened from MedPacsLocalCache (dicomjson ?url=http://127.0.0.1:17890/...).
+   * Files are on this PC, so load the whole study in the background instead of one
+   * 2×2 page. Cloud studies keep the values above. enabled: false = same as cloud.
+   * maxCacheFraction keeps prefetch inside half of the decoded-image cache.
+   */
+  localCachePerformance: {
+    enabled: true,
+    hosts: ['127.0.0.1:17890', 'localhost:17890'],
+    maxNumRequests: {
+      interaction: 8,
+      thumbnail: 6,
+      prefetch: 6,
+    },
+    studyPrefetcher: {
+      maxNumPrefetchRequests: 6,
+      prefetchAllSeries: true,
+      maxImagesPerDisplaySetToPrefetch: 0,
+      maxCacheFraction: 0.5,
+      maxPrefetchWhenActiveLoading: 4,
+      maxPrefetchWhilePlaying: 4,
+    },
+  },
   showErrorDetails: 'dev', // 'always' | 'dev' (no full-screen overlay in production) | 'production'
   // When PACS rejects the requested format (HTTP 406/415, e.g. US rejecting image/jpeg), prompt a
   // restart of this study with the original data source. Original is the last resort, so it has no entry.

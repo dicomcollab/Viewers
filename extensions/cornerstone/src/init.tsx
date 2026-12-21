@@ -78,6 +78,7 @@ import {
 } from './utils/usClipBufferStore';
 import { initViewportDemandCoordinator } from './utils/viewportDemandCoordinator';
 import { configureCineBufferPolicy } from './utils/cineBufferPolicy';
+import { configureLocalCachePerformance } from './utils/localCachePerformanceProfile';
 import { installPerfDebugHandle, registerPerfSnapshotProvider } from './utils/viewerPerfMetrics';
 import { installTileDiagnostics } from './utils/tileDiagnostics';
 import patchStackViewportDestroyedGuard from './utils/patchStackViewportDestroyedGuard';
@@ -300,6 +301,7 @@ export default async function init({
   initCineService(servicesManager);
   initUsInstanceFrameState(servicesManager);
   configureUsClipBuffer(appConfig.usClipBuffer);
+  configureLocalCachePerformance(appConfig.localCachePerformance);
   initUsClipBuffering(servicesManager);
   installTileDiagnostics(servicesManager);
   initUsFrameDistribution(servicesManager);

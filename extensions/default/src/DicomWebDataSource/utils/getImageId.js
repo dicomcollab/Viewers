@@ -69,7 +69,14 @@ export default function getImageId({ instance, frame, config, thumbnail = false 
   }
 
   if (instance.url) {
-    return instance.url;
+    let imageId = instance.url;
+    // Pre-built wadouri:/dicomweb: URLs (local cache dicomjson) must still
+    // receive &frame=N so multiframe cine advances like dicomlocal.
+    if (frame !== undefined && frame !== null) {
+      const base = String(imageId).split('&frame=')[0];
+      imageId = `${base}&frame=${frame}`;
+    }
+    return imageId;
   }
 
   const renderingAttr = thumbnail ? 'thumbnailRendering' : 'imageRendering';

@@ -42,6 +42,7 @@ import { ShepherdJourneyProvider } from 'react-shepherd';
 import { getCookie } from './utils/cookieUtils';
 import { queryClient } from './utils/queryClient';
 import RisPostMessageBridge from './components/RisPostMessageBridge';
+import LocalCacheColdOpenRedirect from './components/LocalCacheColdOpenRedirect';
 import RisAuthSessionBridge from './components/RisAuthSessionBridge';
 import './App.css';
 
@@ -373,6 +374,7 @@ function App({
         future={routerFutureFlags}
       >
         <RisPostMessageBridge />
+        <LocalCacheColdOpenRedirect />
         <RisAuthSessionBridge />
         {authRoutes}
         {appRoutes}

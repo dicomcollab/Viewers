@@ -50,6 +50,10 @@ import { useToggleOneUpViewportGridStore } from '@ohif/extension-default';
 import { clearUsInstanceFrameState } from './utils/usInstanceFrameStateStore';
 import { clearClipBuffers } from './utils/usClipBufferStore';
 import { releaseStudyImageResourcesIfStudyChanged } from './utils/releaseStudyImageResources';
+import {
+  applyLocalCachePerformanceProfile,
+  restoreLocalCachePerformanceProfile,
+} from './utils/localCachePerformanceProfile';
 import { useActiveViewportSegmentationRepresentations } from './hooks/useActiveViewportSegmentationRepresentations';
 import { useMeasurements } from './hooks/useMeasurements';
 import getPanelModule from './getPanelModule';
@@ -101,6 +105,7 @@ const cornerstoneExtension: Types.Extensions.Extension = {
 
   onModeEnter: ({ servicesManager, commandsManager }: withAppTypes): void => {
     releaseStudyImageResourcesIfStudyChanged();
+    applyLocalCachePerformanceProfile(servicesManager);
 
     const { cornerstoneViewportService, toolbarService, segmentationService } =
       servicesManager.services;
@@ -156,6 +161,7 @@ const cornerstoneExtension: Types.Extensions.Extension = {
       imageLoadPoolManager.clearRequestStack(type);
       imageRetrievalPoolManager.clearRequestStack(type);
     });
+    restoreLocalCachePerformanceProfile(servicesManager);
 
     cineService.setIsCineEnabled(false);
     clearUsInstanceFrameState();

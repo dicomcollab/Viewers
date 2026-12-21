@@ -277,15 +277,29 @@ function createDicomJSONApi(dicomJsonConfig) {
       }
 
       displaySet.images.forEach(instance => {
-        const NumberOfFrames = instance.NumberOfFrames || 1;
+        const NumberOfFrames = Number(instance.NumberOfFrames) || 1;
         const instances = instanceMap.get(instance.SOPInstanceUID) || [instance];
-        for (let i = 0; i < NumberOfFrames; i++) {
-          const imageId = getImageId({
-            instance: instances[Math.min(i, instances.length - 1)],
-            frame: NumberOfFrames > 1 ? i : undefined,
-            config: dicomJsonConfig,
-          });
-          imageIds.push(imageId);
+        const first = instances[0] || instance;
+        // Ready URLs (wadouri:http://127.0.0.1:...) use 1-based frame= like dicomlocal / WADO-URI.
+        // Generated dicomweb imageIds keep the historical 0-based frame index.
+        const hasDirectUrl = typeof first.url === 'string' && first.url.length > 0;
+        if (NumberOfFrames > 1) {
+          for (let i = 0; i < NumberOfFrames; i++) {
+            const frame = hasDirectUrl ? i + 1 : i;
+            const imageId = getImageId({
+              instance: instances[Math.min(i, instances.length - 1)],
+              frame,
+              config: dicomJsonConfig,
+            });
+            imageIds.push(imageId);
+          }
+        } else {
+          imageIds.push(
+            getImageId({
+              instance: first,
+              config: dicomJsonConfig,
+            })
+          );
         }
       });
 

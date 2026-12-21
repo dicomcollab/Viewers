@@ -66,6 +66,10 @@ type StudyPrefetcherConfig = {
    * occupy. Past it prefetching stops, so it never evicts what it just loaded.
    */
   maxCacheFraction?: number;
+  /** Concurrent prefetch while the active viewport is still loading (default 2). */
+  maxPrefetchWhenActiveLoading?: number;
+  /** Concurrent prefetch while cine plays (default 1). */
+  maxPrefetchWhilePlaying?: number;
 };
 
 type DisplaySetLoadingState = {
@@ -291,6 +295,15 @@ class StudyPrefetcherService extends PubSubService {
 
   public onModeEnter(): void {
     this._addEventListeners();
+  }
+
+  public getConfig(): StudyPrefetcherConfig {
+    return { ...this.config };
+  }
+
+  /** Runtime override (e.g. local cache studies); takes effect on the next request batch. */
+  public updateConfig(partial: Partial<StudyPrefetcherConfig>): void {
+    Object.assign(this.config, partial);
   }
 
   /**
@@ -1797,14 +1810,17 @@ class StudyPrefetcherService extends PubSubService {
     }
 
     const activeLoaded = this._areActiveDisplaySetsLoaded();
-    let maxConcurrent = activeLoaded
-      ? maxNumPrefetchRequests
-      : StudyPrefetcherService.MAX_PREFETCH_WHEN_ACTIVE_LOADING;
+    const whenActiveLoading =
+      Number(this.config.maxPrefetchWhenActiveLoading) > 0
+        ? Number(this.config.maxPrefetchWhenActiveLoading)
+        : StudyPrefetcherService.MAX_PREFETCH_WHEN_ACTIVE_LOADING;
+    const whilePlaying =
+      Number(this.config.maxPrefetchWhilePlaying) > 0
+        ? Number(this.config.maxPrefetchWhilePlaying)
+        : StudyPrefetcherService.MAX_PREFETCH_WHILE_PLAYING;
+    let maxConcurrent = activeLoaded ? maxNumPrefetchRequests : whenActiveLoading;
     if (this._smoothPlaybackMode) {
-      maxConcurrent = Math.min(
-        maxConcurrent,
-        StudyPrefetcherService.MAX_PREFETCH_WHILE_PLAYING
-      );
+      maxConcurrent = Math.min(maxConcurrent, whilePlaying);
     }
     // Requests of a previous run still use connections until they settle.
     const busy = inflightRequests.size + this._orphanedInflight;
