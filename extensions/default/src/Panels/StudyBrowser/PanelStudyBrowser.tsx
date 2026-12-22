@@ -42,6 +42,66 @@ function getStudySessionKey(studyInstanceUIDs: string[]) {
 }
 
 /**
+ * Study-wide progress is refreshed at most this often. Local Cache studies also apply series
+ * progress on this timer (see the progress subscription in PanelStudyBrowser).
+ */
+const STUDY_PROGRESS_REFRESH_MS = 250;
+
+type DisplaySetLoadProgressEvent = {
+  displaySetInstanceUID: string;
+  numInstances?: number;
+  loadingProgress?: number;
+  showStudyPanelProgress?: boolean;
+  failed?: number;
+};
+
+/** One DISPLAYSET_LOAD_PROGRESS event applied to the panel's loading state. */
+function applyDisplaySetLoadProgress(prev, event: DisplaySetLoadProgressEvent) {
+  const { displaySetInstanceUID, numInstances, loadingProgress, showStudyPanelProgress, failed } =
+    event;
+  const isComplete = loadingProgress != null && loadingProgress >= 1 && !(failed > 0);
+  const existing = prev[displaySetInstanceUID];
+  // Only series the panel is (or was) showing progress for, or that just
+  // finished downloading; others would re-render per image.
+  if (!existing && !showStudyPanelProgress && !isComplete) {
+    return prev;
+  }
+  if (loadingProgress == null && !showStudyPanelProgress) {
+    const next = { ...prev };
+    delete next[displaySetInstanceUID];
+    return next;
+  }
+  if (
+    existing &&
+    existing.loadingProgress === loadingProgress &&
+    existing.numInstances === numInstances &&
+    existing.showStudyPanelProgress === Boolean(showStudyPanelProgress) &&
+    existing.failed === (failed ?? 0)
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    [displaySetInstanceUID]: {
+      loadingProgress,
+      numInstances,
+      showStudyPanelProgress: Boolean(showStudyPanelProgress),
+      failed: failed ?? 0,
+    },
+  };
+}
+
+/** Series whose download finished are no longer tracked as user-requested. */
+function untrackDisplaySets(prev, displaySetInstanceUIDs: string[]) {
+  if (!displaySetInstanceUIDs.some(uid => prev[uid])) {
+    return prev;
+  }
+  const next = { ...prev };
+  displaySetInstanceUIDs.forEach(uid => delete next[uid]);
+  return next;
+}
+
+/**
  * Final study-panel order: DICOM review sort, then images before SR/SEG/etc.
  * Matches ThumbnailList (thumbnail grid, then no-image list) so PgUp/PgDn can follow it.
  * Non-report no-image rows (e.g. unsupported OT) stay before SR so they are not skipped.
@@ -335,53 +395,54 @@ function PanelStudyBrowser({
   useEffect(() => {
     if (!studyPrefetcherService?.subscribe) return;
     let studyProgressTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleStudyProgressRefresh = () => {
-      if (studyProgressTimer) {
-        return;
+    let studyProgressBump = false;
+    // Local Cache studies: series progress arrives many times per second while pages decode.
+    // It is applied together on the refresh timer, so the panel redraws its thumbnails at most
+    // a few times per second (once per event used about half of the browser's main thread).
+    // Cloud studies: applied at once, as before.
+    let pendingLoadProgress: DisplaySetLoadProgressEvent[] = [];
+    let pendingUntracked: string[] = [];
+    const isLocalStudy = () => studyPrefetcherService.isLocalStudy?.() === true;
+    const flushStudyProgress = () => {
+      studyProgressTimer = null;
+      if (pendingLoadProgress.length) {
+        const events = pendingLoadProgress;
+        pendingLoadProgress = [];
+        setDisplaySetsLoadingState(prev => events.reduce(applyDisplaySetLoadProgress, prev));
       }
-      studyProgressTimer = setTimeout(() => {
-        studyProgressTimer = null;
+      if (pendingUntracked.length) {
+        const uids = pendingUntracked;
+        pendingUntracked = [];
+        setPrefetchProgressTrackByUid(prev => untrackDisplaySets(prev, uids));
+      }
+      if (studyProgressBump) {
+        studyProgressBump = false;
         setStudyProgressVersion(version => version + 1);
-      }, 250);
+      }
+    };
+    const scheduleStudyProgressFlush = () => {
+      if (!studyProgressTimer) {
+        studyProgressTimer = setTimeout(flushStudyProgress, STUDY_PROGRESS_REFRESH_MS);
+      }
+    };
+    const scheduleStudyProgressRefresh = () => {
+      studyProgressBump = true;
+      scheduleStudyProgressFlush();
     };
     const subProgress = studyPrefetcherService.subscribe(
       studyPrefetcherService.EVENTS.DISPLAYSET_LOAD_PROGRESS,
-      ({ displaySetInstanceUID, numInstances, loadingProgress, showStudyPanelProgress, failed }) => {
+      (event: DisplaySetLoadProgressEvent) => {
+        const { loadingProgress, showStudyPanelProgress, failed } = event;
         const isComplete = loadingProgress != null && loadingProgress >= 1 && !(failed > 0);
         if (showStudyPanelProgress || isComplete) {
           scheduleStudyProgressRefresh();
         }
-        setDisplaySetsLoadingState(prev => {
-          const existing = prev[displaySetInstanceUID];
-          // Only series the panel is (or was) showing progress for, or that just
-          // finished downloading; others would re-render per image.
-          if (!existing && !showStudyPanelProgress && !isComplete) {
-            return prev;
-          }
-          if (loadingProgress == null && !showStudyPanelProgress) {
-            const next = { ...prev };
-            delete next[displaySetInstanceUID];
-            return next;
-          }
-          if (
-            existing &&
-            existing.loadingProgress === loadingProgress &&
-            existing.numInstances === numInstances &&
-            existing.showStudyPanelProgress === Boolean(showStudyPanelProgress) &&
-            existing.failed === (failed ?? 0)
-          ) {
-            return prev;
-          }
-          return {
-            ...prev,
-            [displaySetInstanceUID]: {
-              loadingProgress,
-              numInstances,
-              showStudyPanelProgress: Boolean(showStudyPanelProgress),
-              failed: failed ?? 0,
-            },
-          };
-        });
+        if (isLocalStudy()) {
+          pendingLoadProgress.push(event);
+          scheduleStudyProgressFlush();
+          return;
+        }
+        setDisplaySetsLoadingState(prev => applyDisplaySetLoadProgress(prev, event));
       }
     );
     const subComplete = studyPrefetcherService.subscribe(
@@ -390,21 +451,21 @@ function PanelStudyBrowser({
         if (!showStudyPanelProgress) {
           return;
         }
+        if (isLocalStudy()) {
+          pendingUntracked.push(displaySetInstanceUID);
+          scheduleStudyProgressRefresh();
+          return;
+        }
         setStudyProgressVersion(version => version + 1);
-        setPrefetchProgressTrackByUid(prev => {
-          if (!prev[displaySetInstanceUID]) {
-            return prev;
-          }
-          const next = { ...prev };
-          delete next[displaySetInstanceUID];
-          return next;
-        });
+        setPrefetchProgressTrackByUid(prev => untrackDisplaySets(prev, [displaySetInstanceUID]));
       }
     );
     return () => {
       if (studyProgressTimer) {
         clearTimeout(studyProgressTimer);
       }
+      pendingLoadProgress = [];
+      pendingUntracked = [];
       subProgress?.unsubscribe?.();
       subComplete?.unsubscribe?.();
     };

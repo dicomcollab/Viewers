@@ -242,6 +242,14 @@ class StudyPrefetcherService extends PubSubService {
    * backward when the user pages the layout.
    */
   private _knownDownloadedFrames = new Map<string, { loaded: number; total: number }>();
+  /**
+   * Local Cache studies: the last load progress / completion sent per display set. With a full
+   * image cache, every evicted frame of a finished display set withdrew its completion and the
+   * next check restored it at once (from _knownDownloadedFrames), sending the same "complete"
+   * many times per second; each one redrew every study panel thumbnail. Events equal to the last
+   * one sent are skipped (see _broadcastDisplaySetEvent).
+   */
+  private _lastDisplaySetEvents = new Map<string, { progress?: string; complete?: string }>();
   /** Studies the user asked to download as a whole. */
   private _requestedStudyUIDs = new Set<string>();
   private config: StudyPrefetcherConfig = {
@@ -316,7 +324,18 @@ class StudyPrefetcherService extends PubSubService {
 
   /** Runtime override (e.g. local cache studies); takes effect on the next request batch. */
   public updateConfig(partial: Partial<StudyPrefetcherConfig>): void {
+    if (
+      partial.localStudy !== undefined &&
+      Boolean(partial.localStudy) !== Boolean(this.config.localStudy)
+    ) {
+      this._lastDisplaySetEvents.clear();
+    }
     Object.assign(this.config, partial);
+  }
+
+  /** The open study's files are on this PC (MedPacs Local Cache). */
+  public isLocalStudy(): boolean {
+    return Boolean(this.config.localStudy);
   }
 
   /**
@@ -332,6 +351,7 @@ class StudyPrefetcherService extends PubSubService {
     this._knownDownloadedFrames.clear();
     this._completedDisplaySets.clear();
     this._completedImageIds.clear();
+    this._lastDisplaySetEvents.clear();
     this._prefetchResidentBytes.clear();
     this._prefetchResidentTotal = 0;
     this._requestedStudyUIDs.clear();
@@ -1101,7 +1121,7 @@ class StudyPrefetcherService extends PubSubService {
         return;
       }
       this._studyPanelProgressDisplaySetUIDs.delete(uid);
-      this._broadcastEvent(this.EVENTS.DISPLAYSET_LOAD_COMPLETE, {
+      this._broadcastDisplaySetEvent(this.EVENTS.DISPLAYSET_LOAD_COMPLETE, {
         displaySetInstanceUID: uid,
         showStudyPanelProgress: true,
       });
@@ -1717,6 +1737,47 @@ class StudyPrefetcherService extends PubSubService {
     return true;
   }
 
+  /**
+   * Load progress / completion of a display set for the study panel (its only listener).
+   * Local Cache studies: an event equal to the last one sent for the display set is skipped, the
+   * panel already shows it. A completion counts again after the progress changed. Cloud studies:
+   * every event is sent, as before.
+   */
+  private _broadcastDisplaySetEvent(
+    eventName: string,
+    payload: {
+      displaySetInstanceUID: string;
+      numInstances?: number;
+      loadingProgress?: number;
+      showStudyPanelProgress?: boolean;
+      failed?: number;
+    }
+  ): void {
+    if (this.config.localStudy) {
+      const uid = payload.displaySetInstanceUID;
+      const last = this._lastDisplaySetEvents.get(uid);
+      if (eventName === this.EVENTS.DISPLAYSET_LOAD_PROGRESS) {
+        const progress = [
+          payload.loadingProgress,
+          payload.numInstances,
+          Boolean(payload.showStudyPanelProgress),
+          payload.failed ?? 0,
+        ].join('|');
+        if (last?.progress === progress) {
+          return;
+        }
+        this._lastDisplaySetEvents.set(uid, { progress });
+      } else if (eventName === this.EVENTS.DISPLAYSET_LOAD_COMPLETE) {
+        const complete = String(Boolean(payload.showStudyPanelProgress));
+        if (last?.complete === complete) {
+          return;
+        }
+        this._lastDisplaySetEvents.set(uid, { ...last, complete });
+      }
+    }
+    this._broadcastEvent(eventName, payload);
+  }
+
   private _triggerDisplaySetEvents(displaySetInstanceUID: string) {
     let progress = this.getDisplaySetLoadProgress(displaySetInstanceUID);
     let justCompleted = false;
@@ -1735,7 +1796,7 @@ class StudyPrefetcherService extends PubSubService {
 
     if (!progress) {
       // No longer tracked (e.g. left the viewport before any prefetch state existed).
-      this._broadcastEvent(this.EVENTS.DISPLAYSET_LOAD_PROGRESS, {
+      this._broadcastDisplaySetEvent(this.EVENTS.DISPLAYSET_LOAD_PROGRESS, {
         displaySetInstanceUID,
         numInstances: undefined,
         loadingProgress: undefined,
@@ -1747,7 +1808,7 @@ class StudyPrefetcherService extends PubSubService {
 
     const { loadingProgress, numInstances, showStudyPanelProgress, failed } = progress;
 
-    this._broadcastEvent(this.EVENTS.DISPLAYSET_LOAD_PROGRESS, {
+    this._broadcastDisplaySetEvent(this.EVENTS.DISPLAYSET_LOAD_PROGRESS, {
       displaySetInstanceUID,
       numInstances,
       loadingProgress,
@@ -1756,7 +1817,7 @@ class StudyPrefetcherService extends PubSubService {
     });
 
     if (justCompleted) {
-      this._broadcastEvent(this.EVENTS.DISPLAYSET_LOAD_COMPLETE, {
+      this._broadcastDisplaySetEvent(this.EVENTS.DISPLAYSET_LOAD_COMPLETE, {
         displaySetInstanceUID,
         showStudyPanelProgress: true,
       });
@@ -1770,7 +1831,7 @@ class StudyPrefetcherService extends PubSubService {
       this._userRequestedDisplaySetUIDs = this._userRequestedDisplaySetUIDs.filter(
         uid => uid !== displaySetInstanceUID
       );
-      this._broadcastEvent(this.EVENTS.DISPLAYSET_LOAD_COMPLETE, {
+      this._broadcastDisplaySetEvent(this.EVENTS.DISPLAYSET_LOAD_COMPLETE, {
         displaySetInstanceUID,
         showStudyPanelProgress: wasTracked || showStudyPanelProgress,
       });
