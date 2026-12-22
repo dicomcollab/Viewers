@@ -298,7 +298,6 @@ export const toolbarSections = {
     'Crosshairs',
     'TrackballRotate',
     '|',
-    'Capture',
     'AddKeyImage',
     'DownloadStudy',
     'Reset',
@@ -346,6 +345,7 @@ export const toolbarSections = {
   ],
 
   MoreTools: [
+    'Capture',
     'invert',
     'ImageSliceSync',
     'ReferenceLines',

@@ -10,12 +10,23 @@ export const ToolKeyImage = (props: IconProps) => (
     {...props}
   >
     <path
-      d="M12 3.5l2.63 5.33 5.87.85-4.25 4.14 1 5.85L12 16.9l-5.25 2.77 1-5.85L3.5 9.68l5.87-.85L12 3.5z"
+      d="M7.4 7.3c.35-.02.68-.15.95-.37l1.59-1.45c.27-.23.6-.36.95-.37h2.49c.35.02.68.15.95.37l1.59 1.45c.27.22.6.35.95.37H19c.94.1 1.66.9 1.65 1.85v7.47c0 .91-.74 1.64-1.65 1.64H5c-.91 0-1.65-.73-1.65-1.64V9.15C3.34 8.2 4.05 7.4 5 7.3h2.4z"
       fill="none"
       stroke="currentColor"
       strokeWidth="1.5"
+      strokeLinecap="round"
       strokeLinejoin="round"
-    ></path>
+    />
+    <circle
+      cx="12"
+      cy="12.1"
+      r="3"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
   </svg>
 );
 

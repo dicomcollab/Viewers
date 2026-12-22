@@ -795,7 +795,7 @@ const toolbarButtons: Button[] = [
     id: 'AddKeyImage',
     uiType: 'ohif.toolButton',
     props: {
-      icon: 'tool-key-image',
+      icon: 'tool-capture',
       label: 'Add Key Image',
       tooltip: 'Add current image to Key Images',
       commands: 'addKeyImage',
