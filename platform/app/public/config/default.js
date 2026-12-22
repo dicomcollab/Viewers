@@ -2573,9 +2573,7 @@ window.config = {
   },
   /**
    * Studies opened from MedPacsLocalCache (dicomjson ?url=http://127.0.0.1:17890/...).
-   * Files are on this PC, so load the whole study in the background instead of one
-   * 2×2 page. Cloud studies keep the values above. enabled: false = same as cloud.
-   * maxCacheFraction keeps prefetch inside half of the decoded-image cache.
+   * Files are on this PC. Cloud studies keep the values above. enabled: false = same as cloud.
    */
   localCachePerformance: {
     enabled: true,
@@ -2583,11 +2581,34 @@ window.config = {
     // JPEG Baseline color (e.g. US): decode with createImageBitmap instead of base64 data URLs
     // (patches/@cornerstonejs+dicom-image-loader+4.9.1.patch). Cloud studies are not affected.
     fastJpegColorDecode: true,
+    // Color JPEG frames (ultrasound) decode in a pool of workers (the viewer stays responsive),
+    // clips on screen keep every worker busy, background prefetch prepares only the start of
+    // the neighbouring pages (pagePrefetch), memory is sized from this PC, and timings go to
+    // the Local Cache service log. false = previous release: whole-study prefetch
+    // (studyPrefetcher below) and decoding on the main thread.
+    fastDecodePipeline: true,
+    // Decode workers. 0 = from this PC: CPU threads - 1, between 2 and 8.
+    decodeWorkers: 0,
+    // Ask the Local Cache service for this PC's CPU and memory (browsers report at most 8 GB).
+    // PCs with 12 GB or more then keep more frames and prepare more of the next pages.
+    useClientProfile: true,
+    // Page timings in the Local Cache service log ([VIEWER] lines: study UID and numbers only).
+    telemetry: true,
+    // With fastDecodePipeline, applied over studyPrefetcher: the first frames of each display
+    // set of the next page and of the previous page (a page = the layout, e.g. 2×2).
+    // Clip limits follow the worker count; to fix them add usClipBuffer: { maxInFlightTotal, … }.
+    pagePrefetch: {
+      order: 'page',
+      pagesAhead: 1,
+      maxImagesPerDisplaySetToPrefetch: 8,
+      prefetchAllSeries: false,
+    },
     maxNumRequests: {
       interaction: 8,
       thumbnail: 6,
       prefetch: 6,
     },
+    // maxCacheFraction keeps prefetch inside half of the decoded-image cache.
     studyPrefetcher: {
       maxNumPrefetchRequests: 6,
       prefetchAllSeries: true,

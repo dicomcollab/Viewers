@@ -96,16 +96,16 @@ const FRAME_LOAD_STALL_MS = 45_000;
  * whole loop over and over. Keep this small: 4 large echo clips already fill
  * the decode cache, and a long lookahead turns into constant network thrash.
  */
-const PLAYHEAD_LOOKAHEAD_FRAMES = 10;
+let PLAYHEAD_LOOKAHEAD_FRAMES = 10;
 /** Once every frame has been downloaded once, fewer slots are enough to refill. */
-const MAX_IN_FLIGHT_PER_CLIP_WHEN_READY = 2;
+let MAX_IN_FLIGHT_PER_CLIP_WHEN_READY = 2;
 /**
  * While any on-screen cine is playing, keep clip downloads small so decode and
  * paint stay ahead of the playhead (otherwise playback slides/stutters until
  * the background download finishes).
  */
-const MAX_IN_FLIGHT_TOTAL_WHILE_PLAYING = 2;
-const MAX_IN_FLIGHT_PER_CLIP_WHILE_PLAYING = 1;
+let MAX_IN_FLIGHT_TOTAL_WHILE_PLAYING = 2;
+let MAX_IN_FLIGHT_PER_CLIP_WHILE_PLAYING = 1;
 const PLAYHEAD_PUMP_INTERVAL_MS = 100;
 
 class FrameEvictedError extends Error {
@@ -143,8 +143,10 @@ function dropPendingCacheEntry(imageId: string): void {
 /**
  * Study-browser thumbnails go first (for US they are frame 1 of each clip, so the
  * tiles paint immediately). Bounded so a hung thumbnail cannot hold clips back.
+ * Local Cache studies use 0: each thumbnail reads a whole clip file, and the
+ * clips on screen matter more than the study panel.
  */
-const THUMBNAILS_FIRST_MAX_WAIT_MS = 4000;
+let THUMBNAILS_FIRST_MAX_WAIT_MS = 4000;
 const THUMBNAILS_RECHECK_MS = 150;
 /** Coalesce per-frame progress into a few study panel updates per second. */
 const PROGRESS_PUBLISH_INTERVAL_MS = 150;
@@ -989,19 +991,59 @@ function syncViewportClip(servicesManager: AppTypes.ServicesManager, viewportId:
   scheduleProgressPublish();
 }
 
-function configureUsClipBuffer(config?: {
+type UsClipBufferConfig = {
   maxInFlightPerClip?: number;
   maxInFlightTotal?: number;
-}): void {
-  const perClip = Math.floor(Number(config?.maxInFlightPerClip));
-  const total = Math.floor(Number(config?.maxInFlightTotal));
+  /** While cine plays on screen (defaults 2 in total, 1 per clip). */
+  maxInFlightTotalWhilePlaying?: number;
+  maxInFlightPerClipWhilePlaying?: number;
+  /** Clips already downloaded once, refilling evicted frames (default 2). */
+  maxInFlightPerClipWhenReady?: number;
+  /** Evicted frames are fetched again this far ahead of the playhead (default 10). */
+  playheadLookaheadFrames?: number;
+  /** How long thumbnails still loading keep clips at one frame each (default 4000; 0 = not at all). */
+  thumbnailsFirstMaxWaitMs?: number;
+};
 
-  if (perClip > 0) {
-    MAX_IN_FLIGHT_PER_CLIP = perClip;
+/**
+ * appConfig.usClipBuffer at start; Local Cache studies raise the limits while they are open
+ * (their frames decode in a worker pool, so more requests in flight keep every worker busy).
+ * Values that are not positive numbers are ignored.
+ */
+function configureUsClipBuffer(config?: UsClipBufferConfig): void {
+  const read = (value: unknown): number => {
+    const n = Math.floor(Number(value));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+
+  MAX_IN_FLIGHT_PER_CLIP = read(config?.maxInFlightPerClip) || MAX_IN_FLIGHT_PER_CLIP;
+  MAX_IN_FLIGHT_TOTAL = read(config?.maxInFlightTotal) || MAX_IN_FLIGHT_TOTAL;
+  MAX_IN_FLIGHT_TOTAL_WHILE_PLAYING =
+    read(config?.maxInFlightTotalWhilePlaying) || MAX_IN_FLIGHT_TOTAL_WHILE_PLAYING;
+  MAX_IN_FLIGHT_PER_CLIP_WHILE_PLAYING =
+    read(config?.maxInFlightPerClipWhilePlaying) || MAX_IN_FLIGHT_PER_CLIP_WHILE_PLAYING;
+  MAX_IN_FLIGHT_PER_CLIP_WHEN_READY =
+    read(config?.maxInFlightPerClipWhenReady) || MAX_IN_FLIGHT_PER_CLIP_WHEN_READY;
+  PLAYHEAD_LOOKAHEAD_FRAMES = read(config?.playheadLookaheadFrames) || PLAYHEAD_LOOKAHEAD_FRAMES;
+
+  // 0 is a valid value here (do not wait for thumbnails).
+  const thumbnailsWait = Math.floor(Number(config?.thumbnailsFirstMaxWaitMs));
+  if (Number.isFinite(thumbnailsWait) && thumbnailsWait >= 0) {
+    THUMBNAILS_FIRST_MAX_WAIT_MS = thumbnailsWait;
   }
-  if (total > 0) {
-    MAX_IN_FLIGHT_TOTAL = total;
-  }
+}
+
+/** Current limits, so a temporary profile (Local Cache study) can put them back. */
+function getUsClipBufferConfig(): Required<UsClipBufferConfig> {
+  return {
+    maxInFlightPerClip: MAX_IN_FLIGHT_PER_CLIP,
+    maxInFlightTotal: MAX_IN_FLIGHT_TOTAL,
+    maxInFlightTotalWhilePlaying: MAX_IN_FLIGHT_TOTAL_WHILE_PLAYING,
+    maxInFlightPerClipWhilePlaying: MAX_IN_FLIGHT_PER_CLIP_WHILE_PLAYING,
+    maxInFlightPerClipWhenReady: MAX_IN_FLIGHT_PER_CLIP_WHEN_READY,
+    playheadLookaheadFrames: PLAYHEAD_LOOKAHEAD_FRAMES,
+    thumbnailsFirstMaxWaitMs: THUMBNAILS_FIRST_MAX_WAIT_MS,
+  };
 }
 
 function initUsClipBuffering(servicesManager: AppTypes.ServicesManager): void {
@@ -1126,10 +1168,36 @@ function isClipFrameFailed(imageId: string | undefined): boolean {
   return false;
 }
 
+/**
+ * Clips on screen, for timing a page (Local Cache telemetry). `visible` lets the caller tell a
+ * page that is still attaching its clips from a new page; `key` is for that comparison in the
+ * browser only (telemetry sends counts, never keys or image ids).
+ */
+function getVisibleClipSummary() {
+  const visible: { key: string; frames: number; downloaded: number }[] = [];
+  let framesTotal = 0;
+  let framesDownloaded = 0;
+  clips.forEach(clip => {
+    if (!clip.viewers.size) {
+      return;
+    }
+    visible.push({ key: clip.key, frames: clip.imageIds.length, downloaded: clip.downloadedCount });
+    framesTotal += clip.imageIds.length;
+    framesDownloaded += clip.downloadedCount;
+  });
+  return {
+    visible,
+    clips: visible.length,
+    framesTotal,
+    framesDownloaded,
+  };
+}
+
 /** Totals for diagnostics (no image ids). */
 function getClipBufferStats() {
   let visibleClips = 0;
   let decoded = 0;
+  let downloaded = 0;
   let frames = 0;
   let failed = 0;
   clips.forEach(clip => {
@@ -1138,6 +1206,7 @@ function getClipBufferStats() {
     }
     visibleClips += 1;
     decoded += clip.loaded;
+    downloaded += clip.downloadedCount;
     frames += clip.imageIds.length;
     failed += clip.failed.size;
   });
@@ -1145,6 +1214,8 @@ function getClipBufferStats() {
     clips: clips.size,
     visibleClips,
     visibleFramesDecoded: decoded,
+    /** Decoded at least once (evicted ones included). */
+    visibleFramesDownloaded: downloaded,
     visibleFramesTotal: frames,
     visibleFramesFailed: failed,
     inFlight: totalInFlight,
@@ -1159,6 +1230,8 @@ export {
   configureUsClipBuffer,
   ensureViewportClipBuffered,
   getClipBufferStats,
+  getUsClipBufferConfig,
+  getVisibleClipSummary,
   isClipFrameFailed,
   getViewportClipDebugInfo,
   getViewportClipProgress,

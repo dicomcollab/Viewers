@@ -8,6 +8,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '../Tooltip';
 import { Icons } from '../Icons';
 
 type StudyDownloadProgress = {
+  /** Every file is on this PC (MedPacs Local Cache): show "On this PC", not a download bar. */
+  isLocal?: boolean;
   downloaded: number;
   total: number;
   isPrefetching: boolean;
@@ -91,6 +93,27 @@ const StudyDownloadStatus = ({ progress }: { progress: StudyDownloadProgress }) 
           style={{ width: `${Math.max(2, fraction * 100)}%` }}
         />
       </div>
+    </div>
+  );
+};
+
+/**
+ * Study opened from MedPacs Local Cache: every file is already on this PC. Frames of the page on
+ * screen are only being prepared (decoded), which is not a download.
+ */
+const LocalStudyStatus = ({ progress }: { progress: StudyDownloadProgress }) => {
+  const preparing = Boolean(progress.isPrefetching);
+  return (
+    <div
+      className="flex items-center justify-between gap-2 px-2 pb-1.5 pt-1 text-[11px] leading-none"
+      role="status"
+      aria-label={preparing ? 'On this PC, preparing images' : 'On this PC'}
+    >
+      <span className="text-primary-light flex min-w-0 items-center gap-1 truncate">
+        <Icons.StatusSuccess className="h-3.5 w-3.5 shrink-0" />
+        On this PC
+      </span>
+      <span className="shrink-0 text-white/60">{preparing ? 'Preparing images…' : 'Ready'}</span>
     </div>
   );
 };
@@ -211,7 +234,10 @@ const StudyItem = ({
     return () => observer.disconnect();
   }, []);
 
+  // Local Cache study: files are on this PC, so no download bar and no "download all" button.
+  const isLocalStudy = Boolean(studyProgress?.isLocal);
   const showStudyDownloadBar =
+    !isLocalStudy &&
     Boolean(studyProgress?.isPrefetching) &&
     studyProgress.total > 0 &&
     studyProgress.downloaded < studyProgress.total;
@@ -277,7 +303,7 @@ const StudyItem = ({
                   <div className="max-w-full overflow-hidden truncate">{modalities}</div>
                   <div>{numInstances}</div>
                 </div>
-                {onPrefetchStudy && (
+                {onPrefetchStudy && !isLocalStudy && (
                   <StudyPrefetchControl
                     progress={studyProgress}
                     onPrefetch={() => onPrefetchStudy(StudyInstanceUID)}
@@ -292,6 +318,7 @@ const StudyItem = ({
             </div>
           </AccordionTrigger>
           {showStudyDownloadBar && <StudyDownloadStatus progress={studyProgress} />}
+          {isLocalStudy && <LocalStudyStatus progress={studyProgress} />}
         </div>
         <AccordionContent
           onClick={event => {

@@ -62,6 +62,29 @@ if (!process.env.APP_CONFIG) {
   defineValues['process.env.APP_CONFIG'] = '';
 }
 
+/**
+ * patch-package (/patches, applied by `yarn install`) edits files inside node_modules without
+ * changing the package version, and webpack's filesystem cache treats node_modules packages as
+ * unchanged while their version is the same. Without this key a build keeps the module from
+ * before the patch (seen with @cornerstonejs/dicom-image-loader). Any change to /patches starts
+ * a fresh cache (one full build).
+ */
+function getPatchesCacheVersion() {
+  const patchesDir = path.resolve(__dirname, '../patches');
+  try {
+    const hash = require('crypto').createHash('sha256');
+    fs.readdirSync(patchesDir)
+      .sort()
+      .forEach(name => {
+        hash.update(name);
+        hash.update(fs.readFileSync(path.join(patchesDir, name)));
+      });
+    return `patches-${hash.digest('hex').slice(0, 16)}`;
+  } catch (error) {
+    return 'patches-none';
+  }
+}
+
 module.exports = (env, argv, { SRC_DIR, ENTRY }) => {
   const mode = NODE_ENV === 'production' ? 'production' : 'development';
   const isProdBuild = NODE_ENV === 'production';
@@ -98,6 +121,7 @@ module.exports = (env, argv, { SRC_DIR, ENTRY }) => {
     },
     cache: {
       type: 'filesystem',
+      version: getPatchesCacheVersion(),
     },
     module: {
       noParse: [/(dicomicc)/],

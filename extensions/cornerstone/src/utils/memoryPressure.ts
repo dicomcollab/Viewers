@@ -51,6 +51,9 @@ type CachedImageEntry = {
 };
 
 let installed = false;
+let installedMaxCacheSize: number | undefined;
+/** Local Cache study open on a PC with more memory than Chrome reports (see setMemoryBudgetFloor). */
+let budgetFloor: { visible: number; grow: number } | null = null;
 let visibleBudget = MIN_VISIBLE_BUDGET;
 /** Highest budget the on-screen clips may grow to; lowered after an allocation failure. */
 let growCeiling = MIN_VISIBLE_BUDGET;
@@ -436,13 +439,63 @@ export function onMemoryRestore(callback: () => void): () => void {
   return () => restoreCallbacks.delete(callback);
 }
 
+/**
+ * Local Cache studies: navigator.deviceMemory stops at 8 GB, but the MedPacs Local Cache service
+ * reports the PC's real memory. While such a study is open the decoded-image budget is at least
+ * `visibleMb` (growing up to `growCeilingMb`); it is never lowered by this, and after an
+ * out-of-memory failure in this tab it is not raised. null = back to the device defaults.
+ */
+export function setMemoryBudgetFloor(
+  floor: { visibleMb: number; growCeilingMb: number } | null
+): void {
+  const visible = Math.floor(Number(floor?.visibleMb) * MB);
+  const grow = Math.floor(Number(floor?.growCeilingMb) * MB);
+  budgetFloor =
+    floor && visible > 0 ? { visible, grow: Math.max(visible, grow > 0 ? grow : visible) } : null;
+
+  if (!installed || lastOomReliefAt > 0) {
+    return;
+  }
+
+  const defaultVisible = computeVisibleBudget(installedMaxCacheSize);
+  visibleBudget = budgetFloor ? Math.max(defaultVisible, budgetFloor.visible) : defaultVisible;
+  const defaultGrow = computeGrowCeiling(installedMaxCacheSize);
+  growCeiling = budgetFloor ? Math.max(defaultGrow, budgetFloor.grow) : defaultGrow;
+  deviceGrowCeiling = growCeiling;
+
+  if (trimmedForHiddenTab || document.visibilityState === 'hidden') {
+    return;
+  }
+  cache.setMaxCacheSize(visibleBudget);
+  if (cache.getCacheSize() > visibleBudget) {
+    trimCacheTo(visibleBudget);
+  }
+}
+
+/** Budget numbers for diagnostics (MB). */
+export function getMemoryBudgetInfo() {
+  return {
+    visibleMb: Math.round(visibleBudget / MB),
+    growCeilingMb: Math.round(growCeiling / MB),
+    floorMb: budgetFloor ? Math.round(budgetFloor.visible / MB) : 0,
+    cacheMb: Math.round(cache.getCacheSize() / MB),
+    maxCacheMb: Math.round(cache.getMaxCacheSize() / MB),
+    hadOutOfMemory: lastOomReliefAt > 0,
+  };
+}
+
 export function installMemoryPressureManager({
   configuredMaxCacheSize,
 }: {
   configuredMaxCacheSize?: number;
 } = {}): void {
+  installedMaxCacheSize = configuredMaxCacheSize;
   visibleBudget = computeVisibleBudget(configuredMaxCacheSize);
   growCeiling = computeGrowCeiling(configuredMaxCacheSize);
+  if (budgetFloor && lastOomReliefAt === 0) {
+    visibleBudget = Math.max(visibleBudget, budgetFloor.visible);
+    growCeiling = Math.max(growCeiling, budgetFloor.grow);
+  }
   deviceGrowCeiling = growCeiling;
   patchMaxCacheSize();
   cache.setMaxCacheSize(visibleBudget);

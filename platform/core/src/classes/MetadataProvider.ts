@@ -1,6 +1,7 @@
 import queryString from 'query-string';
 import dicomParser from 'dicom-parser';
 import { utilities } from '@cornerstonejs/core';
+import type { Enums as CornerstoneEnums } from '@cornerstonejs/core';
 import { imageIdToURI } from '../utils';
 import DicomMetadataStore from '../services/DicomMetadataStore';
 import fetchPaletteColorLookupTableData from '../utils/metadataProvider/fetchPaletteColorLookupTableData';
@@ -599,14 +600,23 @@ const WADO_IMAGE_LOADER = {
     // Fallback for DX images.
     // TODO: We should use the rest of the results of this function
     // to update the UI somehow
-    let { PixelSpacing, type } = getPixelSpacingInformation(instance) || {};
+    let PixelSpacing;
+    let type;
 
-    // Do not let unsafe US region deltas drive imagePlaneModule spacing.
-    if (instance.SequenceOfUltrasoundRegions) {
-      if (!isUsRegionSpacingSafeForDisplay(instance)) {
-        PixelSpacing = undefined;
-        type = undefined;
-      } else if (PixelSpacing) {
+    // Do not let unsafe US region deltas drive imagePlaneModule spacing. Their result is not
+    // used, so cornerstone is not asked at all: for several regions it logs a console warning
+    // on every call, i.e. several times for every frame of a clip.
+    if (instance.SequenceOfUltrasoundRegions && !isUsRegionSpacingSafeForDisplay(instance)) {
+      PixelSpacing = undefined;
+      type = undefined;
+    } else {
+      // Not every result variant has `type` (the US one has none).
+      const spacingInformation = getPixelSpacingInformation(instance) as
+        | { PixelSpacing?: number[]; type?: CornerstoneEnums.CalibrationTypes }
+        | undefined;
+      PixelSpacing = spacingInformation?.PixelSpacing;
+      type = spacingInformation?.type;
+      if (instance.SequenceOfUltrasoundRegions && PixelSpacing) {
         PixelSpacing = correctUsPixelSpacingAxes(PixelSpacing);
       }
     }

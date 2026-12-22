@@ -30,6 +30,8 @@ enum StudyPrefetchOrder {
   closest = 'closest',
   downward = 'downward',
   upward = 'upward',
+  /** The page(s) after the display sets on screen, then the page before them (layout paging). */
+  page = 'page',
 }
 
 /**
@@ -70,6 +72,13 @@ type StudyPrefetcherConfig = {
   maxPrefetchWhenActiveLoading?: number;
   /** Concurrent prefetch while cine plays (default 1). */
   maxPrefetchWhilePlaying?: number;
+  /** order 'page': how many pages after the one on screen (the page before it comes after them). */
+  pagesAhead?: number;
+  /**
+   * Every file of the open study is on this PC (MedPacs Local Cache). The study panel then shows
+   * "On this PC" instead of a download bar: decoding frames is not downloading.
+   */
+  localStudy?: boolean;
 };
 
 type DisplaySetLoadingState = {
@@ -131,6 +140,8 @@ export type DisplaySetDownloadProgress = {
 };
 
 export type StudyDownloadProgress = {
+  /** Every file of the study is on this PC (MedPacs Local Cache): nothing to download. */
+  isLocal?: boolean;
   /** Image display sets of the study that are fully downloaded. */
   downloaded: number;
   total: number;
@@ -254,6 +265,8 @@ class StudyPrefetcherService extends PubSubService {
     maxImagesPerDisplaySetToPrefetch: 0,
     prefetchAllSeries: false,
     maxCacheFraction: 0.5,
+    pagesAhead: 1,
+    localStudy: false,
   };
 
   // Properties set by Cornerstone extension (initStudyPrefetcherService)
@@ -645,6 +658,7 @@ class StudyPrefetcherService extends PubSubService {
     }
 
     return {
+      isLocal: Boolean(this.config.localStudy),
       downloaded,
       total: displaySets.length,
       isPrefetching,
@@ -1409,14 +1423,45 @@ class StudyPrefetcherService extends PubSubService {
     return sortedDisplaySets;
   }
 
+  /**
+   * Order 'page' (layout paging, e.g. a 2×2 grid): the `pagesAhead` pages after the display sets
+   * on screen, then the page before them, in study panel order. A page is as many display sets
+   * as the layout has viewports.
+   */
+  private _getPageDisplaySets(displaySets: DisplaySet[], activeDisplaySetIndex: number) {
+    const onViewport = this._getOnViewportDisplaySetUIDs();
+    const indexes = displaySets
+      .map((displaySet, index) => (onViewport.has(displaySet.displaySetInstanceUID) ? index : -1))
+      .filter(index => index >= 0);
+
+    if (!indexes.length) {
+      return this._getDownwardDisplaySets(displaySets, activeDisplaySetIndex);
+    }
+
+    const viewports = this._servicesManager.services.viewportGridService.getState()?.viewports as
+      | { size?: number }
+      | undefined;
+    const pageSize = Math.max(1, Number(viewports?.size) || indexes.length);
+    const pagesAhead = Math.max(1, Math.floor(Number(this.config.pagesAhead) || 1));
+    const first = Math.min(...indexes);
+    const last = Math.max(...indexes);
+
+    return [
+      ...displaySets.slice(last + 1, last + 1 + pageSize * pagesAhead),
+      ...displaySets.slice(Math.max(0, first - pageSize), first),
+    ];
+  }
+
   private _getSortedDisplaySetsToPrefetch(displaySets: DisplaySet[]): DisplaySet[] {
     if (!this._activeDisplaySetsInstanceUIDs?.length) {
       return [];
     }
 
-    const displaySetsCount = this.config.prefetchAllSeries
-      ? Infinity
-      : Math.max(0, Number(this.config.displaySetsCount) || 0);
+    // Order 'page' already limits itself to the neighbouring pages.
+    const displaySetsCount =
+      this.config.prefetchAllSeries || this.config.order === StudyPrefetchOrder.page
+        ? Infinity
+        : Math.max(0, Number(this.config.displaySetsCount) || 0);
     const activeDisplaySetsInstanceUIDs = this._activeDisplaySetsInstanceUIDs;
     const [activeDisplaySetUID] = activeDisplaySetsInstanceUIDs;
     const activeDisplaySetIndex = displaySets.findIndex(
@@ -1426,6 +1471,7 @@ class StudyPrefetcherService extends PubSubService {
       [StudyPrefetchOrder.closest]: this._getClosestDisplaySets,
       [StudyPrefetchOrder.downward]: this._getDownwardDisplaySets,
       [StudyPrefetchOrder.upward]: this._getUpwardDisplaySets,
+      [StudyPrefetchOrder.page]: this._getPageDisplaySets,
     };
     const { order } = this.config;
     const fnGetDisplaySets = getDisplaySetsFunctionsMap[order];

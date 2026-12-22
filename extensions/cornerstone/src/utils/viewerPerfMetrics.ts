@@ -83,6 +83,12 @@ function resetPerf(): void {
   timings.clear();
 }
 
+/** One timing without building a whole snapshot: how often it was recorded and its last value. */
+function getPerfTiming(name: string): { count: number; lastMs: number } {
+  const timing = timings.get(name);
+  return { count: timing?.count ?? 0, lastMs: timing ? Math.round(timing.last) : 0 };
+}
+
 function installPerfDebugHandle(): void {
   if (typeof window === 'undefined') {
     return;
@@ -96,6 +102,7 @@ function installPerfDebugHandle(): void {
 export {
   countPerf,
   getPerfSnapshot,
+  getPerfTiming,
   installPerfDebugHandle,
   recordPerfTiming,
   registerPerfSnapshotProvider,

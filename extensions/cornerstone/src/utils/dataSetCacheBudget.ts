@@ -132,4 +132,24 @@ function installDataSetCacheBudget(maxSizeMB?: number): void {
   eventTarget.addEventListener(DATASETS_CACHE_CHANGED, onDataSetsCacheChanged);
 }
 
-export { installDataSetCacheBudget, resetDataSetCacheBudget };
+/** Budget in MB right now (so a temporary override can be put back). */
+function getDataSetCacheBudgetMB(): number {
+  return budgetBytes / MB;
+}
+
+/**
+ * Change the budget while the viewer runs (Local Cache studies: files come from this PC and the
+ * service reports the real memory). A lower budget applies at the next file load.
+ */
+function setDataSetCacheBudgetMB(maxSizeMB: number): void {
+  if (Number(maxSizeMB) > 0) {
+    budgetBytes = Number(maxSizeMB) * MB;
+  }
+}
+
+export {
+  getDataSetCacheBudgetMB,
+  installDataSetCacheBudget,
+  resetDataSetCacheBudget,
+  setDataSetCacheBudgetMB,
+};
