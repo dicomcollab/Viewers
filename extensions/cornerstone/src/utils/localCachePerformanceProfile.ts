@@ -291,6 +291,35 @@ function removeDecodeHook(): void {
   delete (window as Window & { __medpacsLocalJpegDecode?: unknown }).__medpacsLocalJpegDecode;
 }
 
+/**
+ * Cloud studies (appConfig.workerColorJpegDecode): the same worker pool for color JPEG frames
+ * inside DICOM files, instead of base64 image decoding on the main thread. The patched
+ * dicom-image-loader checks __medpacsCloudColorJpegDecode.
+ */
+let cloudColorDecodeEnabled = false;
+const MAX_CLOUD_DECODE_WORKERS = 6;
+
+function startCloudColorDecode(): void {
+  if (!cloudColorDecodeEnabled || !isLocalJpegDecodePoolAvailable()) {
+    return;
+  }
+  configureLocalJpegDecodePool({
+    workers: Math.min(MAX_CLOUD_DECODE_WORKERS, getDefaultDecodeWorkers()),
+  });
+  installDecodeHook();
+}
+
+function configureCloudColorDecode(enabled?: boolean): void {
+  cloudColorDecodeEnabled = enabled === true;
+  (
+    window as Window & { __medpacsCloudColorJpegDecode?: boolean }
+  ).__medpacsCloudColorJpegDecode = cloudColorDecodeEnabled;
+  // A Local Cache study owns the pool while it is open; stopFastPipeline hands it back.
+  if (!session) {
+    startCloudColorDecode();
+  }
+}
+
 function setWorkers(current: Session, workers: number): void {
   const next = Math.min(8, Math.max(1, Math.floor(workers)));
   if (next === current.workers) {
@@ -674,6 +703,7 @@ function stopFastPipeline(): void {
   if (saved?.dataSetBudgetMb) {
     setDataSetCacheBudgetMB(saved.dataSetBudgetMb);
   }
+  startCloudColorDecode();
 }
 
 // ---------------------------------------------------------------------------
@@ -741,6 +771,7 @@ function restoreLocalCachePerformanceProfile(servicesManager: AppTypes.ServicesM
 }
 
 export {
+  configureCloudColorDecode,
   configureLocalCachePerformance,
   isLocalCacheStudyOpen,
   applyLocalCachePerformanceProfile,

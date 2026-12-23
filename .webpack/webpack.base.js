@@ -67,9 +67,20 @@ if (!process.env.APP_CONFIG) {
  * changing the package version, and webpack's filesystem cache treats node_modules packages as
  * unchanged while their version is the same. Without this key a build keeps the module from
  * before the patch (seen with @cornerstonejs/dicom-image-loader). Any change to /patches starts
- * a fresh cache (one full build).
+ * a fresh cache (one full build). The cache does not notice changes of the build configuration
+ * itself (Babel, browser targets, loader rules) either, so those files are part of the key.
  */
-function getPatchesCacheVersion() {
+const CACHE_KEY_FILES = [
+  '../babel.config.js',
+  '../.browserslistrc',
+  './webpack.base.js',
+  './rules/transpileJavaScript.js',
+  './rules/cssToJavaScript.js',
+  './helpers/excludeNodeModulesExcept.js',
+  '../platform/app/.webpack/webpack.pwa.js',
+];
+
+function getCacheVersion() {
   const patchesDir = path.resolve(__dirname, '../patches');
   try {
     const hash = require('crypto').createHash('sha256');
@@ -79,6 +90,7 @@ function getPatchesCacheVersion() {
         hash.update(name);
         hash.update(fs.readFileSync(path.join(patchesDir, name)));
       });
+    CACHE_KEY_FILES.forEach(file => hash.update(fs.readFileSync(path.resolve(__dirname, file))));
     return `patches-${hash.digest('hex').slice(0, 16)}`;
   } catch (error) {
     return 'patches-none';
@@ -101,7 +113,10 @@ module.exports = (env, argv, { SRC_DIR, ENTRY }) => {
       // },
       //runtimeChunk: 'single',
       minimize: isProdBuild,
-      sideEffects: false,
+      // Production: drop the unused files of packages that declare themselves free of side
+      // effects (lucide-react, date-fns...). Our own packages and Cornerstone are excluded from
+      // this, see the `sideEffects: true` rule below.
+      sideEffects: isProdBuild,
     },
     output: {
       // clean: true,
@@ -121,13 +136,21 @@ module.exports = (env, argv, { SRC_DIR, ENTRY }) => {
     },
     cache: {
       type: 'filesystem',
-      version: getPatchesCacheVersion(),
+      version: getCacheVersion(),
     },
     module: {
       noParse: [/(dicomicc)/],
       rules: [
         ...(isProdBuild
-          ? []
+          ? [
+              {
+                // Never drop a file of ours or of Cornerstone because nothing it exports is used:
+                // some only register something (tools, loaders, styles).
+                test: /[\\/](platform|extensions|modes|@cornerstonejs|@kitware)[\\/]/,
+                exclude: /[\\/]node_modules[\\/](?!@cornerstonejs|@kitware|@ohif)/,
+                sideEffects: true,
+              },
+            ]
           : [
               ...(IS_COVERAGE
                 ? [
@@ -266,6 +289,8 @@ module.exports = (env, argv, { SRC_DIR, ENTRY }) => {
     config.optimization.minimizer = [
       new TerserJSPlugin({
         parallel: true,
+        // Copied as is and already minified by their authors.
+        exclude: /^(ort|dicom-microscopy-viewer)\//,
         terserOptions: {},
       }),
     ];

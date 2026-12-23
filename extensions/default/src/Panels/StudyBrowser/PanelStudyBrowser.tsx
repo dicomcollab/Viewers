@@ -396,13 +396,11 @@ function PanelStudyBrowser({
     if (!studyPrefetcherService?.subscribe) return;
     let studyProgressTimer: ReturnType<typeof setTimeout> | null = null;
     let studyProgressBump = false;
-    // Local Cache studies: series progress arrives many times per second while pages decode.
-    // It is applied together on the refresh timer, so the panel redraws its thumbnails at most
-    // a few times per second (once per event used about half of the browser's main thread).
-    // Cloud studies: applied at once, as before.
+    // Series progress arrives many times per second while a study downloads or decodes. It is
+    // applied together on the refresh timer, so the panel redraws its thumbnails at most a few
+    // times per second (once per event used about half of the browser's main thread).
     let pendingLoadProgress: DisplaySetLoadProgressEvent[] = [];
     let pendingUntracked: string[] = [];
-    const isLocalStudy = () => studyPrefetcherService.isLocalStudy?.() === true;
     const flushStudyProgress = () => {
       studyProgressTimer = null;
       if (pendingLoadProgress.length) {
@@ -437,12 +435,8 @@ function PanelStudyBrowser({
         if (showStudyPanelProgress || isComplete) {
           scheduleStudyProgressRefresh();
         }
-        if (isLocalStudy()) {
-          pendingLoadProgress.push(event);
-          scheduleStudyProgressFlush();
-          return;
-        }
-        setDisplaySetsLoadingState(prev => applyDisplaySetLoadProgress(prev, event));
+        pendingLoadProgress.push(event);
+        scheduleStudyProgressFlush();
       }
     );
     const subComplete = studyPrefetcherService.subscribe(
@@ -451,13 +445,8 @@ function PanelStudyBrowser({
         if (!showStudyPanelProgress) {
           return;
         }
-        if (isLocalStudy()) {
-          pendingUntracked.push(displaySetInstanceUID);
-          scheduleStudyProgressRefresh();
-          return;
-        }
-        setStudyProgressVersion(version => version + 1);
-        setPrefetchProgressTrackByUid(prev => untrackDisplaySets(prev, [displaySetInstanceUID]));
+        pendingUntracked.push(displaySetInstanceUID);
+        scheduleStudyProgressRefresh();
       }
     );
     return () => {

@@ -75,6 +75,11 @@ type StudyPrefetcherConfig = {
   /** order 'page': how many pages after the one on screen (the page before it comes after them). */
   pagesAhead?: number;
   /**
+   * Download the whole study shown in the active viewport without a click: series on screen
+   * first, then the ones after them. Not used for Local Cache studies (files are on this PC).
+   */
+  autoDownloadStudy?: boolean;
+  /**
    * Every file of the open study is on this PC (MedPacs Local Cache). The study panel then shows
    * "On this PC" instead of a download bar: decoding frames is not downloading.
    */
@@ -172,8 +177,16 @@ interface IImageLoadPoolManager {
     additionalDetails: Record<string, unknown>,
     priority?: number
   );
-  clearRequestStack(type: string): void;
+  filterRequests(keep: (request: { additionalDetails?: object }) => boolean): void;
 }
+
+/**
+ * Marks this service's requests in the pool it shares with Cornerstone. They carry no `imageId`:
+ * `stackContextPrefetch` (CT/MR stacks) drops every queued prefetch request with an imageId of
+ * its stack each time the slice changes, and a dropped request never settles. It would hold its
+ * concurrency slot for good and the download progress would stop.
+ */
+const POOL_REQUEST_DETAILS = { studyPrefetcher: true };
 
 interface IImageLoader {
   loadAndCacheImage(imageId: string, options: any): Promise<any>;
@@ -227,6 +240,8 @@ class StudyPrefetcherService extends PubSubService {
    * prefetcher restarts (active viewport / layout changes) until downloaded.
    */
   private _userRequestedDisplaySetUIDs: string[] = [];
+  /** Entries of _userRequestedDisplaySetUIDs queued by autoDownloadStudy, not by a click. */
+  private _autoRequestedDisplaySetUIDs = new Set<string>();
   private _viewportDownloadProgress = new Map<string, ViewportDownloadProgress>();
   private _imageIdsToDisplaySetsMap = new Map<string, Set<string>>();
   /**
@@ -274,6 +289,7 @@ class StudyPrefetcherService extends PubSubService {
     prefetchAllSeries: false,
     maxCacheFraction: 0.5,
     pagesAhead: 1,
+    autoDownloadStudy: false,
     localStudy: false,
   };
 
@@ -347,6 +363,7 @@ class StudyPrefetcherService extends PubSubService {
     this._pauseReasons.clear();
     this._smoothPlaybackMode = false;
     this._userRequestedDisplaySetUIDs = [];
+    this._autoRequestedDisplaySetUIDs.clear();
     this._viewportDownloadProgress.clear();
     this._knownDownloadedFrames.clear();
     this._completedDisplaySets.clear();
@@ -490,8 +507,25 @@ class StudyPrefetcherService extends PubSubService {
    * Used by the study panel to show instance download progress.
    * Study-wide frame totals use `_knownDownloadedFrames` separately so a page
    * change does not drop the header count (see getStudyDownloadProgress).
+   * Never below that high-water mark, so a thumbnail and the study header agree
+   * after frames were evicted from the cache.
    */
   public getDisplaySetLoadProgress(
+    displaySetInstanceUID: string
+  ): DisplaySetDownloadProgress | undefined {
+    const progress = this._getCachedLoadProgress(displaySetInstanceUID);
+    const known = this._knownDownloadedFrames.get(displaySetInstanceUID);
+    if (!progress || !known) {
+      return progress;
+    }
+    return {
+      ...progress,
+      loadingProgress: Math.max(progress.loadingProgress, Math.min(1, known.loaded / known.total)),
+    };
+  }
+
+  /** Load progress that goes down again when frames of a tracked display set are evicted. */
+  private _getCachedLoadProgress(
     displaySetInstanceUID: string
   ): DisplaySetDownloadProgress | undefined {
     const displaySet = this._servicesManager.services.displaySetService.getDisplaySetByUID(
@@ -551,7 +585,8 @@ class StudyPrefetcherService extends PubSubService {
     }
     this._recordKnownDownloadedFrames(
       displaySetInstanceUID,
-      Math.round(Math.min(1, state.loadingProgress) * Math.max(1, state.numInstances)),
+      Math.round(Math.min(1, state.loadingProgress) * Math.max(1, state.numInstances)) -
+        state.failedImageIds.size,
       state.numInstances
     );
     return {
@@ -879,7 +914,10 @@ class StudyPrefetcherService extends PubSubService {
       ...requestedUIDs,
       ...this._userRequestedDisplaySetUIDs.filter(uid => !requested.has(uid)),
     ];
-    requestedUIDs.forEach(uid => this._retryFailedImages(uid));
+    requestedUIDs.forEach(uid => {
+      this._autoRequestedDisplaySetUIDs.delete(uid);
+      this._retryFailedImages(uid);
+    });
 
     if (!this._isRunning) {
       this._startPrefetching();
@@ -1030,6 +1068,59 @@ class StudyPrefetcherService extends PubSubService {
     this._updateDisplaySetLoadingProgress(state);
   }
 
+  /**
+   * autoDownloadStudy: queue the rest of the study in the active viewport. Rebuilt on every
+   * (re)start so the order follows what is on screen; series the user clicked stay first.
+   */
+  private _queueAutomaticStudyDownload(): void {
+    const isAutomatic = (uid: string) => this._autoRequestedDisplaySetUIDs.has(uid);
+    const clicked = this._userRequestedDisplaySetUIDs.filter(uid => !isAutomatic(uid));
+    this._userRequestedDisplaySetUIDs = clicked;
+    this._autoRequestedDisplaySetUIDs.clear();
+
+    // Memory full: queueing again would only stop again right away.
+    if (
+      !this.config.autoDownloadStudy ||
+      this.config.localStudy ||
+      this._isPrefetchBudgetExhausted()
+    ) {
+      return;
+    }
+
+    const [activeUID] = this._activeDisplaySetsInstanceUIDs;
+    const activeDisplaySet =
+      activeUID && this._servicesManager.services.displaySetService.getDisplaySetByUID(activeUID);
+    if (!activeDisplaySet) {
+      return;
+    }
+
+    const { StudyInstanceUID } = activeDisplaySet;
+    const uids = this._getStudyImageDisplaySets(StudyInstanceUID).map(
+      displaySet => displaySet.displaySetInstanceUID
+    );
+    const onViewport = this._getOnViewportDisplaySetUIDs();
+    const activeIndex = uids.indexOf(activeUID);
+    const ordered = new Set([
+      ...uids.filter(uid => onViewport.has(uid)),
+      ...uids.slice(activeIndex + 1),
+      ...uids,
+    ]);
+
+    ordered.forEach(uid => {
+      const clip = this._viewportDownloadProgress.get(uid);
+      // A clip on screen is downloaded by its viewport.
+      const clipDownloading = clip && clip.loaded < clip.total;
+      if (!this._completedDisplaySets.has(uid) && !clipDownloading && !clicked.includes(uid)) {
+        this._autoRequestedDisplaySetUIDs.add(uid);
+      }
+    });
+
+    if (this._autoRequestedDisplaySetUIDs.size) {
+      this._requestedStudyUIDs.add(StudyInstanceUID);
+      this._userRequestedDisplaySetUIDs = [...clicked, ...this._autoRequestedDisplaySetUIDs];
+    }
+  }
+
   /** Put every outstanding user request at the front of the queue (most recent first). */
   private _enqueueUserRequestedDisplaySets(): void {
     const { displaySetService } = this._servicesManager.services;
@@ -1056,7 +1147,10 @@ class StudyPrefetcherService extends PubSubService {
     );
 
     // First frames of every display set before the rest of any of them, so each
-    // one can be shown and start its cine before the budget runs out.
+    // one can be shown and start its cine before the budget runs out. Series on screen are
+    // being read now: all of their frames go before everything else.
+    const onViewport = this._getOnViewportDisplaySetUIDs();
+    const onScreen: ImageRequest[] = [];
     const heads: ImageRequest[] = [];
     const tails: ImageRequest[] = [];
     const headSize = this._getHeadSize();
@@ -1067,15 +1161,19 @@ class StudyPrefetcherService extends PubSubService {
       this._studyPanelProgressDisplaySetUIDs.add(uid);
       this._addDisplaySetLoadingState(displaySet);
       const requests = this._buildDisplaySetImageRequests(displaySet);
-      heads.push(...requests.slice(0, headSize));
-      tails.push(...requests.slice(headSize));
+      if (onViewport.has(uid)) {
+        onScreen.push(...requests);
+      } else {
+        heads.push(...requests.slice(0, headSize));
+        tails.push(...requests.slice(headSize));
+      }
 
       if (this._displaySetLoadingStates.has(uid)) {
         this._triggerDisplaySetEvents(uid);
       }
     });
 
-    this._pendingRequests.unshift(...heads, ...tails);
+    this._pendingRequests.unshift(...onScreen, ...heads, ...tails);
   }
 
   /** Frames per display set loaded first; Infinity when uncapped. */
@@ -1575,7 +1673,9 @@ class StudyPrefetcherService extends PubSubService {
       failedImageIds,
     } = displaySetLoadingState;
     if (volumeStreamProgress) {
-      const { framesProcessed, numberOfFrames } = volumeStreamProgress;
+      const { numberOfFrames } = volumeStreamProgress;
+      // The volume may stop half way (layout change) while its images go on loading one by one.
+      const framesProcessed = Math.max(volumeStreamProgress.framesProcessed, loadedImageIds.size);
       const total = Math.max(1, numberOfFrames, numInstances);
       displaySetLoadingState.loadingProgress = Math.min(1, framesProcessed / total);
       displaySetLoadingState.numInstances = Math.max(displaySetLoadingState.numInstances, total);
@@ -1585,7 +1685,7 @@ class StudyPrefetcherService extends PubSubService {
     const denom = Math.max(1, numInstances);
     const done = loadedImageIds.size + failedImageIds.size;
     displaySetLoadingState.loadingProgress = done / denom;
-    this._recordKnownDownloadedFrames(displaySetInstanceUID, done, denom);
+    this._recordKnownDownloadedFrames(displaySetInstanceUID, loadedImageIds.size, denom);
   }
 
   private _addDisplaySetLoadingState(displaySet: DisplaySet): void {
@@ -1779,20 +1879,22 @@ class StudyPrefetcherService extends PubSubService {
   }
 
   private _triggerDisplaySetEvents(displaySetInstanceUID: string) {
-    let progress = this.getDisplaySetLoadProgress(displaySetInstanceUID);
+    // Completion follows the cache, what the panel shows does not go back (high-water mark).
+    const cached = this._getCachedLoadProgress(displaySetInstanceUID);
     let justCompleted = false;
 
     if (
-      progress &&
+      cached &&
       !this._completedDisplaySets.has(displaySetInstanceUID) &&
-      progress.loadingProgress >= 1 &&
-      !(progress.failed > 0) &&
-      progress.numInstances >= this._getExpectedInstanceCount(displaySetInstanceUID)
+      cached.loadingProgress >= 1 &&
+      !(cached.failed > 0) &&
+      cached.numInstances >= this._getExpectedInstanceCount(displaySetInstanceUID)
     ) {
-      this._markDisplaySetCompleted(displaySetInstanceUID, progress.numInstances);
-      progress = this.getDisplaySetLoadProgress(displaySetInstanceUID);
+      this._markDisplaySetCompleted(displaySetInstanceUID, cached.numInstances);
       justCompleted = true;
     }
+
+    const progress = this.getDisplaySetLoadProgress(displaySetInstanceUID);
 
     if (!progress) {
       // No longer tracked (e.g. left the viewport before any prefetch state existed).
@@ -1826,7 +1928,7 @@ class StudyPrefetcherService extends PubSubService {
 
     // Finished with failures: stop tracking it as in progress so the study
     // panel offers the download (retry) button again.
-    if (loadingProgress >= 1 && !this._completedDisplaySets.has(displaySetInstanceUID)) {
+    if (cached.loadingProgress >= 1 && !this._completedDisplaySets.has(displaySetInstanceUID)) {
       const wasTracked = this._studyPanelProgressDisplaySetUIDs.delete(displaySetInstanceUID);
       this._userRequestedDisplaySetUIDs = this._userRequestedDisplaySetUIDs.filter(
         uid => uid !== displaySetInstanceUID
@@ -1975,7 +2077,7 @@ class StudyPrefetcherService extends PubSubService {
           );
         },
         this.requestType,
-        { imageId }
+        POOL_REQUEST_DETAILS
       );
 
       this._stats.sent += 1;
@@ -2053,6 +2155,7 @@ class StudyPrefetcherService extends PubSubService {
     this._isRunning = true;
 
     this._loadDisplaySets();
+    this._queueAutomaticStudyDownload();
     this._enqueueUserRequestedDisplaySets();
     this._sendNextRequests();
     this._broadcastEvent(this.EVENTS.SERVICE_STARTED, {});
@@ -2071,7 +2174,7 @@ class StudyPrefetcherService extends PubSubService {
 
     // Mark all inflight requests as aborted before clearing the map. Started ones
     // keep their connection until they settle, so they still count against
-    // maxNumPrefetchRequests; queued ones are dropped with the request stack.
+    // maxNumPrefetchRequests; queued ones are removed from the pool.
     this._inflightRequests.forEach(inflightRequest => {
       inflightRequest.aborted = true;
       if (inflightRequest.started) {
@@ -2084,7 +2187,10 @@ class StudyPrefetcherService extends PubSubService {
     this._studyPanelProgressDisplaySetUIDs.clear();
     this._imageIdsToDisplaySetsMap.clear();
     this._inflightRequests.clear();
-    this.imageLoadPoolManager.clearRequestStack(this.requestType);
+    // Only our own: stacks and volumes on screen have requests in this pool too.
+    this.imageLoadPoolManager.filterRequests(
+      request => !(request.additionalDetails as { studyPrefetcher?: boolean })?.studyPrefetcher
+    );
 
     this._broadcastEvent(this.EVENTS.SERVICE_STOPPED, {});
   }

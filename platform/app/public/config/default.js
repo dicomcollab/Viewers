@@ -280,7 +280,9 @@ function applyRisAuthSessionFromPostMessage(data) {
     }
   }
 
-  const sessionDataSourceFormat = readDataSourceFormatFromRisPayload(data);
+  const sessionDataSourceFormat = acceptRisSessionDataSourceFormat(
+    readDataSourceFormatFromRisPayload(data)
+  );
   if (sessionDataSourceFormat) {
     mergePreferencesCache({ dataSourceFormat: sessionDataSourceFormat });
     applyDataSourceFormatBeforeAppStart(sessionDataSourceFormat);
@@ -1919,6 +1921,8 @@ function readDataSourceFormatFromRisPayload(data) {
  * Last value confirmed by GET getPreferences, with the cookie value seen at that time.
  * A cookie that can't be overwritten from the viewer (e.g. set on the RIS parent domain)
  * would otherwise keep winning over the newer API value on every load.
+ * `stale`: older values the API value replaced. A RIS tab opened before the change keeps
+ * sending its old value with every AUTH_SESSION message.
  */
 function readVerifiedDataSourceFormat() {
   try {
@@ -1927,6 +1931,7 @@ function readVerifiedDataSourceFormat() {
       return {
         value: parsed.value,
         cookie: typeof parsed.cookie === 'string' ? parsed.cookie : '',
+        stale: Array.isArray(parsed.stale) ? parsed.stale : [],
       };
     }
   } catch (_) {
@@ -1935,25 +1940,58 @@ function readVerifiedDataSourceFormat() {
   return null;
 }
 
-function writeVerifiedDataSourceFormat(value) {
+function writeVerifiedDataSourceFormat(value, olderValues = []) {
   try {
+    const previous = readVerifiedDataSourceFormat();
+    const stale = new Set(olderValues);
+    if (previous) {
+      if (previous.value === value) {
+        previous.stale.forEach(old => stale.add(old));
+      } else {
+        stale.add(previous.value);
+      }
+    }
+    stale.delete(value);
+    stale.delete('');
     localStorage.setItem(
       DATA_SOURCE_FORMAT_VERIFIED_KEY,
-      JSON.stringify({ value, cookie: readDataSourceFormatCookie() })
+      JSON.stringify({ value, cookie: readDataSourceFormatCookie(), stale: [...stale] })
     );
   } catch (_) {
     /* ignore */
   }
 }
 
-/** API-verified value while the cookie is unchanged since verification; otherwise the cookie. */
+/** API-verified value unless the cookie holds one not seen before; the API check then confirms it. */
 function getPreferredDataSourceFormat() {
   const cookieValue = readDataSourceFormatCookie();
   const verified = readVerifiedDataSourceFormat();
-  if (verified && verified.cookie === cookieValue) {
+  if (
+    verified &&
+    (!cookieValue || verified.cookie === cookieValue || verified.stale.includes(cookieValue))
+  ) {
     return verified.value;
   }
   return cookieValue;
+}
+
+/** Values RIS sent to this page in AUTH_SESSION messages. */
+const _risSessionDataSourceFormats = new Set();
+let _dataSourceFormatVerifiedOnThisPage = false;
+
+/**
+ * The data source of an AUTH_SESSION message, or the API-verified one when the message holds a
+ * value that was already replaced (the message has also written it to the cookie: put it back).
+ */
+function acceptRisSessionDataSourceFormat(value) {
+  if (!value) return value;
+  _risSessionDataSourceFormats.add(value);
+  const verified = readVerifiedDataSourceFormat();
+  if (!verified || verified.value === value) return value;
+  if (!_dataSourceFormatVerifiedOnThisPage && !verified.stale.includes(value)) return value;
+  setUserPreferenceCookie('dataSourceFormat', verified.value);
+  writeVerifiedDataSourceFormat(verified.value, [value]);
+  return verified.value;
 }
 
 function getAppStartupDataSourceName() {
@@ -2023,10 +2061,12 @@ function applyDataSourceFormatPreference(format) {
   const value = normalizeDataSourceFormat(format);
   if (!value) return;
 
-  if (readDataSourceFormatCookie() !== value) {
+  const previousCookie = readDataSourceFormatCookie();
+  if (previousCookie !== value) {
     setUserPreferenceCookie('dataSourceFormat', value);
   }
-  writeVerifiedDataSourceFormat(value);
+  writeVerifiedDataSourceFormat(value, [previousCookie, ..._risSessionDataSourceFormats]);
+  _dataSourceFormatVerifiedOnThisPage = true;
   mergePreferencesCache({ dataSourceFormat: value });
   mergePreferencesApiData({ dataSourceFormat: value });
 
@@ -2078,6 +2118,43 @@ async function syncDataSourcePreferenceFromApi() {
     }
   } catch (error) {
     console.warn('[DataSourcePreference] Could not verify data source with RIS:', error);
+  }
+}
+
+/**
+ * Studies the user switched to the original data source because the PACS could not serve them in
+ * the preferred format (written by dataSource406Fallback.js in the cornerstone extension):
+ * { [StudyInstanceUIDs]: { from, to, at } }. Opening or reloading such a study with the source
+ * that failed goes straight to the one that works. The saved preference is not changed.
+ */
+function applyRememberedStudyDataSource() {
+  try {
+    const { pathname, search, hash } = window.location;
+    let studyKey = '';
+    for (const [key, value] of new URLSearchParams(search)) {
+      if (key.toLowerCase() === 'studyinstanceuids') studyKey = value;
+    }
+    if (!studyKey) return;
+    const remembered = JSON.parse(localStorage.getItem('ohifStudyDataSourceFallback') || '{}')[
+      studyKey
+    ];
+    if (!remembered || !remembered.to) return;
+    const known = window.config.dataSources.some(ds => ds.sourceName === remembered.to);
+    const explicit = getExplicitRouteDataSourceName();
+    if (!known || (explicit || window.config.defaultDataSourceName) !== remembered.from) return;
+
+    const segments = pathname.split('/').filter(Boolean);
+    const index = segments.lastIndexOf(remembered.from);
+    if (index !== -1) {
+      segments[index] = remembered.to;
+    } else if (!explicit && segments[segments.length - 1] === 'viewer') {
+      segments.push(remembered.to);
+    } else {
+      return;
+    }
+    window.history.replaceState(window.history.state, '', `/${segments.join('/')}${search}${hash}`);
+  } catch (_) {
+    /* ignore */
   }
 }
 
@@ -2480,8 +2557,10 @@ window.config = {
   dicomApiRoot: MED_PACS_DICOMWEB_API_ROOT,
   // JWT session auth via cookie (see getKeyImagesAuthHeader) — no Basic credentials in client config.
   // risReportUrl: `${RIS_PORTAL_ORIGIN}/report`,
-  // some windows systems have issues with more than 3 web workers
-  maxNumberOfWebWorkers: 3,
+  // Decode workers, at most CPU threads - 1. Lower to 3 if a Windows PC has trouble with more.
+  maxNumberOfWebWorkers: 6,
+  // Color JPEG frames inside DICOM files (ultrasound): decode in workers, not on the main thread.
+  workerColorJpegDecode: true,
   // below flag is for performance reasons, but it might not work for all servers
   showWarningMessageForCrossOrigin: true,
   showCPUFallbackMessage: true,
@@ -2504,9 +2583,12 @@ window.config = {
     autoPlay: true,
     syncMode: 'syncPlayback',
   },
-  // Load only first series metadata on init; load other series when user clicks (requires enableStudyLazyLoad on data source).
+  // Show the first images before the metadata of every series is loaded (requires enableStudyLazyLoad on data source).
   loadSeriesMetadataOnDemand: true,
-  // When loadSeriesMetadataOnDemand is true, load this many series in background so thumbnails appear (0 = none).
+  // Image series loaded before the first images show; 4 fills a 2×2 page. The other series
+  // follow in the background, a few at a time. 0 = wait for every series.
+  initialSeriesMetadataCount: 4,
+  // Only for a hanging protocol with its own minSeriesLoaded: remaining series to load (0 = all).
   loadSeriesMetadataOnDemandBackgroundCount: 5,
   /**
    * Browser-side image cache (IndexedDB) so reopening a study / reloading the page
@@ -2529,8 +2611,13 @@ window.config = {
   dicomFileCacheMaxSizeMB: 512,
   studyPrefetcher: {
     enabled: true,
+    // Download the whole open study in the background without a click (until maxCacheFraction).
+    autoDownloadStudy: true,
     // Concurrent prefetch requests, including ones still running from before a page change.
-    maxNumPrefetchRequests: 3,
+    // 5 leaves one of the browser's ~6 HTTP/1.1 connections for the image on screen.
+    maxNumPrefetchRequests: 5,
+    maxPrefetchWhenActiveLoading: 4,
+    maxPrefetchWhilePlaying: 3,
     // Look-ahead: the next 4 display sets (one 2×2 page) after the active one…
     displaySetsCount: 4,
     // …first 30 frames each (enough to show it and start its cine). "Download study" loads
@@ -2569,7 +2656,7 @@ window.config = {
   maxNumRequests: {
     interaction: 8,
     thumbnail: 4,
-    prefetch: 2,
+    prefetch: 5,
   },
   /**
    * Studies opened from MedPacsLocalCache (dicomjson ?url=http://127.0.0.1:17890/...).
@@ -2904,6 +2991,8 @@ window.config = {
   //   },
   // },
 };
+
+applyRememberedStudyDataSource();
 
 // Verify the data source against RIS (shares the page's single getPreferences request).
 syncDataSourcePreferenceFromApi();

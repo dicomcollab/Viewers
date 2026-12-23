@@ -3,14 +3,19 @@
  * ultrasound clip that cannot be served as image/jpeg), tell the user which view is
  * not supported and offer to switch to the original data source.
  *
- * The switch is per study URL only; the user's saved data source preference is not changed.
+ * The switch is per study; the user's saved data source preference is not changed. The study is
+ * remembered, so reloading or reopening it does not go back to the format that failed
+ * (applyRememberedStudyDataSource in config/default.js reads STUDY_FALLBACK_KEY).
  */
 
 const SESSION_FLAG = 'ohif406FallbackInProgress';
 const SESSION_TARGET = 'ohif406FallbackTarget';
 const OVERLAY_ID = 'ohif-406-fallback-overlay';
 const LEGACY_OVERLAY_SHOWN_KEY = 'ohif406OverlayShown';
-const PROMPT_SHOWN_KEY_PREFIX = 'ohifUnsupportedFormatPrompt:';
+const STUDY_FALLBACK_KEY = 'ohifStudyDataSourceFallback';
+const MAX_REMEMBERED_STUDIES = 100;
+/** Studies prompted since the page loaded: a reload asks again instead of showing no images. */
+const promptedUrls = new Set();
 
 const UNSUPPORTED_FORMAT_STATUSES = new Set([406, 415]);
 
@@ -104,10 +109,41 @@ export function buildFallbackNavigationUrl(fallbackSource, currentSource) {
 }
 
 function getPromptShownKey() {
-  if (typeof window === 'undefined') {
-    return PROMPT_SHOWN_KEY_PREFIX;
+  return typeof window === 'undefined' ? '' : window.location.pathname + window.location.search;
+}
+
+/** StudyInstanceUIDs of the URL. */
+function getStudyKey() {
+  for (const [key, value] of new URLSearchParams(window.location.search || '')) {
+    if (key.toLowerCase() === 'studyinstanceuids') {
+      return value;
+    }
   }
-  return `${PROMPT_SHOWN_KEY_PREFIX}${window.location.pathname}${window.location.search}`;
+  return '';
+}
+
+function readRememberedStudies() {
+  try {
+    return JSON.parse(localStorage.getItem(STUDY_FALLBACK_KEY) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+
+function rememberStudyFallback(from, to) {
+  const studyKey = getStudyKey();
+  if (!studyKey || !from) {
+    return;
+  }
+  try {
+    const studies = { ...readRememberedStudies(), [studyKey]: { from, to, at: Date.now() } };
+    const newest = Object.entries(studies)
+      .sort(([, a], [, b]) => b.at - a.at)
+      .slice(0, MAX_REMEMBERED_STUDIES);
+    localStorage.setItem(STUDY_FALLBACK_KEY, JSON.stringify(Object.fromEntries(newest)));
+  } catch {
+    // Storage full or blocked: the switch still works, the study is asked again next time.
+  }
 }
 
 /**
@@ -119,6 +155,8 @@ export function navigateTo406FallbackDataSource(currentSource, fallbackSource) {
     console.warn('[406 fallback] Could not build fallback URL');
     return;
   }
+
+  rememberStudyFallback(currentSource, fallbackSource);
 
   if (typeof sessionStorage !== 'undefined') {
     sessionStorage.removeItem(SESSION_FLAG);
@@ -241,13 +279,21 @@ export function handleDataSource406(options = {}) {
   }
 
   const promptKey = getPromptShownKey();
+  if (promptedUrls.has(promptKey)) {
+    return true;
+  }
+  promptedUrls.add(promptKey);
+
+  // Already switched before (e.g. RIS opened the study again in this tab): no second question.
+  const remembered = readRememberedStudies()[getStudyKey()];
+  if (remembered?.from === currentSource && remembered.to === fallbackSource) {
+    navigateTo406FallbackDataSource(currentSource, fallbackSource);
+    return true;
+  }
+
   if (typeof sessionStorage !== 'undefined') {
-    if (sessionStorage.getItem(promptKey) === '1') {
-      return true;
-    }
     sessionStorage.setItem(SESSION_FLAG, '1');
     sessionStorage.setItem(SESSION_TARGET, fallbackSource);
-    sessionStorage.setItem(promptKey, '1');
   }
 
   console.warn(

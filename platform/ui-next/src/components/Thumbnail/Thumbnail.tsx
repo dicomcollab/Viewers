@@ -94,7 +94,7 @@ const Thumbnail = ({
     normalizedLoadingProgress != null ? Math.round(normalizedLoadingProgress * 100) : null;
 
   const renderProgressLabel = () => (
-    <div className="text-primary-light flex items-center gap-1 text-[10px] font-medium">
+    <div className="flex items-center gap-1 text-[10px] font-medium text-white">
       {loadedCount != null ? (
         <span>
           {loadedCount}/{numInstances} ({loadingPercent}%)

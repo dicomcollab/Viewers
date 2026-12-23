@@ -110,7 +110,10 @@ module.exports = (env, argv) => {
             },
           },
           {
-            from: '../../../node_modules/onnxruntime-web/dist',
+            // Only the runtime is fetched by URL (wasmPaths 'ort/' in @cornerstonejs/ai); the
+            // JavaScript is in the bundle, and training builds and source maps are not used.
+            from: 'ort-wasm*.wasm',
+            context: path.resolve(__dirname, '../../../node_modules/onnxruntime-web/dist'),
             to: `${DIST_DIR}/ort`,
           },
           // Short term solution to make sure GCloud config is available in output
@@ -143,7 +146,7 @@ module.exports = (env, argv) => {
               swDest: 'sw.js',
               swSrc: path.join(SRC_DIR, 'service-worker.js'),
               // Need to exclude the theme as it is updated independently
-              exclude: [/theme/],
+              exclude: [/theme/, /\.map$/, /^ort\//],
               // Cache large files for the manifests to avoid warning messages
               maximumFileSizeToCacheInBytes: 1024 * 1024 * 50,
             }),
@@ -215,6 +218,28 @@ module.exports = (env, argv) => {
         chunkFilename: '[id].[contenthash].css',
       })
     );
+    // Libraries of the main bundle in files of their own: they rarely change, so browsers keep
+    // them cached after a deployment and a rebuild only minifies our own code again.
+    // Workers and lazy chunks keep webpack's defaults.
+    const isAppChunk = chunk => chunk.name === 'app';
+    mergedConfig.optimization.splitChunks = {
+      cacheGroups: {
+        imagingVendor: {
+          test: /[\\/]node_modules[\\/](@cornerstonejs|@kitware|dcmjs|dicom-parser|dicomweb-client|gl-matrix)[\\/]/,
+          name: 'vendor-imaging',
+          chunks: isAppChunk,
+          priority: 20,
+          enforce: true,
+        },
+        appVendor: {
+          test: /[\\/]node_modules[\\/].*\.(js|mjs|cjs|json)$/,
+          name: 'vendor',
+          chunks: isAppChunk,
+          priority: 10,
+          enforce: true,
+        },
+      },
+    };
     // OHIF viewer app bundle is large by design (extensions, cornerstone, etc.)
     mergedConfig.performance = {
       hints: false,

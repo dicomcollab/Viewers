@@ -63,6 +63,13 @@ const ProgressRing = ({ fraction }: { fraction: number }) => {
 const StudyDownloadStatus = ({ progress }: { progress: StudyDownloadProgress }) => {
   const fraction = getStudyDownloadFraction(progress);
   const percent = Math.floor(fraction * 100);
+  const isComplete = progress.total > 0 && progress.downloaded >= progress.total;
+  // Neither running nor complete: failed frames, or the memory limit was reached.
+  const label = isComplete
+    ? 'Study downloaded'
+    : progress.isPrefetching
+      ? 'Downloading study'
+      : 'Partly downloaded';
   const detail =
     progress.totalFrames > 0
       ? `${progress.loadedFrames ?? 0}/${progress.totalFrames} frames`
@@ -78,13 +85,17 @@ const StudyDownloadStatus = ({ progress }: { progress: StudyDownloadProgress }) 
       aria-valuenow={percent}
     >
       <div className="mb-1 flex items-center justify-between gap-2 text-[11px] leading-none">
-        <span className="text-primary-light flex min-w-0 items-center gap-1 truncate">
-          <Icons.Download className="h-3.5 w-3.5 shrink-0" />
-          Downloading study
+        <span className="flex min-w-0 items-center gap-1 truncate font-medium text-white">
+          {isComplete ? (
+            <Icons.StatusSuccess className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <Icons.Download className="h-3.5 w-3.5 shrink-0" />
+          )}
+          {label}
         </span>
         <span className="shrink-0 tabular-nums text-white">
           <span className="font-semibold">{percent}%</span>
-          <span className="text-white/60"> · {detail}</span>
+          <span> · {detail}</span>
         </span>
       </div>
       <div className="h-1 overflow-hidden rounded-full bg-white/10">
@@ -109,11 +120,11 @@ const LocalStudyStatus = ({ progress }: { progress: StudyDownloadProgress }) => 
       role="status"
       aria-label={preparing ? 'On this PC, preparing images' : 'On this PC'}
     >
-      <span className="text-primary-light flex min-w-0 items-center gap-1 truncate">
+      <span className="flex min-w-0 items-center gap-1 truncate font-medium text-white">
         <Icons.StatusSuccess className="h-3.5 w-3.5 shrink-0" />
         On this PC
       </span>
-      <span className="shrink-0 text-white/60">{preparing ? 'Preparing images…' : 'Ready'}</span>
+      <span className="shrink-0 text-white">{preparing ? 'Preparing images…' : 'Ready'}</span>
     </div>
   );
 };
@@ -236,11 +247,11 @@ const StudyItem = ({
 
   // Local Cache study: files are on this PC, so no download bar and no "download all" button.
   const isLocalStudy = Boolean(studyProgress?.isLocal);
+  // Stays visible once the download started, also when it is complete.
   const showStudyDownloadBar =
     !isLocalStudy &&
-    Boolean(studyProgress?.isPrefetching) &&
-    studyProgress.total > 0 &&
-    studyProgress.downloaded < studyProgress.total;
+    studyProgress?.total > 0 &&
+    (Boolean(studyProgress.isPrefetching) || studyProgress.loadedFrames > 0);
 
   return (
     <Accordion

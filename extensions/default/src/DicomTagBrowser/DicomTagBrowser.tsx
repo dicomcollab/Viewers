@@ -123,6 +123,9 @@ const DicomTagBrowser = ({
     return rows.filter(row => matchedRowIds.has(row.uid));
   }, [rows, filterValue]);
 
+  const selectedSeriesLabel =
+    displaySetList.find(ds => ds.value === selectedDisplaySetInstanceUID)?.label || 'Select Series';
+
   return (
     <div className="dicom-tag-browser-content bg-muted">
       <div className="mb-6 flex flex-row items-start pl-1">
@@ -133,9 +136,9 @@ const DicomTagBrowser = ({
               value={selectedDisplaySetInstanceUID}
               onValueChange={value => onSelectChange({ value })}
             >
-              <SelectTrigger>
-                {displaySetList.find(ds => ds.value === selectedDisplaySetInstanceUID)?.label ||
-                  'Select Series'}
+              <SelectTrigger title={selectedSeriesLabel}>
+                {/* The trigger has a fixed height and only truncates a span. */}
+                <span className="min-w-0">{selectedSeriesLabel}</span>
               </SelectTrigger>
               <SelectContent>
                 {displaySetList.map(item => {

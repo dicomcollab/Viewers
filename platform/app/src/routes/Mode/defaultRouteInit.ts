@@ -1,6 +1,12 @@
 import getStudies from './studiesList';
 import { DicomMetadataStore, log, utils, Enums } from '@ohif/core';
 import isSeriesFilterUsed from '../../utils/isSeriesFilterUsed';
+import {
+  fillEmptyViewports,
+  hasImageDisplaySet,
+  splitInitialSeries,
+  startWithLimit,
+} from './initialSeriesLoading';
 
 const { getSplitParam } = utils;
 
@@ -68,6 +74,10 @@ export async function defaultRouteInit(
   }
 
   const unsubscriptions = [];
+  let isRouteActive = true;
+  unsubscriptions.push(() => {
+    isRouteActive = false;
+  });
   const issuedWarningSeries = [];
   const { unsubscribe: instanceAddedUnsubscribe } = DicomMetadataStore.subscribe(
     DicomMetadataStore.EVENTS.INSTANCES_ADDED,
@@ -149,6 +159,35 @@ export async function defaultRouteInit(
       } else {
         flat.forEach(pr => pr.start());
       }
+    }
+
+    // Show the first images after a few series instead of after the metadata of every series.
+    const staged =
+      loadSeriesMetadataOnDemand &&
+      !displaySetFromUrl &&
+      !filters?.seriesInstanceUID?.length &&
+      promises.length === 1
+        ? splitInitialSeries(promises[0].value, Number(appConfig?.initialSeriesMetadataCount))
+        : null;
+
+    if (staged) {
+      await Promise.allSettled(staged.initial.map(pr => pr.start()));
+      const isActive = () => isRouteActive;
+
+      if (!hasImageDisplaySet(displaySetService.getActiveDisplaySets())) {
+        // Nothing to show in those series: wait for the others.
+        await startWithLimit(staged.remaining, isActive);
+        applyHangingProtocol();
+        return;
+      }
+
+      applyHangingProtocol();
+      void startWithLimit(staged.remaining, isActive).then(() => {
+        if (isRouteActive) {
+          fillEmptyViewports(servicesManager);
+        }
+      });
+      return;
     }
 
     promises.forEach(promise => {

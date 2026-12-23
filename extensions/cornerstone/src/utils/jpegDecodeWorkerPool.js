@@ -111,7 +111,7 @@ self.onmessage = function (event) {
 };
 `;
 
-const MAX_WORKERS = 2;
+const MAX_WORKERS = 6;
 const DECODE_TIMEOUT_MS = 15000;
 
 let workers = null;

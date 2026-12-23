@@ -190,7 +190,17 @@ declare global {
         prefetchAllSeries?: boolean;
         /** Share of the decoded-image cache prefetched frames may use before prefetch stops. */
         maxCacheFraction?: number;
+        /** Concurrent prefetch while the active viewport is still loading. */
+        maxPrefetchWhenActiveLoading?: number;
+        /** Concurrent prefetch while cine plays. */
+        maxPrefetchWhilePlaying?: number;
+        /** Download the whole open study in the background without a click. */
+        autoDownloadStudy?: boolean;
       };
+      /** Cloud studies: decode color JPEG frames inside DICOM (ultrasound) in workers. */
+      workerColorJpegDecode?: boolean;
+      /** Image series whose metadata is loaded before the first image shows (0 = all). */
+      initialSeriesMetadataCount?: number;
       /** US cine: wait for decoded frames (true) or play on with empty frames (false, default). */
       cineBuffer?: {
         waitForFrames?: boolean;
