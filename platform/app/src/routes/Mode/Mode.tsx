@@ -332,8 +332,11 @@ export default function ModeRoute({
 
       // Move hotkeys setup here, after onModeEnter
       const hotkeys = customizationService.getCustomization('ohif.hotkeyBindings');
-      // Load hotkeys from API preferences (will fallback to defaults if API fails)
-      await hotkeysManager.setDefaultHotKeys(hotkeys, true);
+      // Load hotkeys from API preferences (will fallback to defaults if API fails).
+      // Not awaited here: the study's series load meanwhile, the first layout waits for it.
+      const preferencesReady = hotkeysManager
+        .setDefaultHotKeys(hotkeys, true)
+        .catch(error => console.warn('Failed to set hotkeys', error));
 
       /**
        * The next line should get all the query parameters provided by the URL
@@ -384,6 +387,7 @@ export default function ModeRoute({
           dataSource,
           filters,
           appConfig,
+          preferencesReady,
         },
         hangingProtocolIdToUse,
         stageIndexToUse

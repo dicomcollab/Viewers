@@ -17,10 +17,19 @@ const { getSplitParam } = utils;
  * @param props.studyInstanceUIDs for a list of studies to read
  * @param props.dataSource to read the data from
  * @param props.filters filters from query params to read the data from
+ * @param props.preferencesReady user preferences being loaded; the series load meanwhile, the
+ *   first layout waits for it. Must not reject.
  * @returns array of subscriptions to cancel
  */
 export async function defaultRouteInit(
-  { servicesManager, studyInstanceUIDs, dataSource, filters, appConfig }: withAppTypes,
+  {
+    servicesManager,
+    studyInstanceUIDs,
+    dataSource,
+    filters,
+    appConfig,
+    preferencesReady,
+  }: withAppTypes<{ preferencesReady?: Promise<void> }>,
   hangingProtocolId,
   stageIndex
 ) {
@@ -171,18 +180,19 @@ export async function defaultRouteInit(
         : null;
 
     if (staged) {
-      await Promise.allSettled(staged.initial.map(pr => pr.start()));
+      await Promise.allSettled([...staged.initial.map(pr => pr.start()), preferencesReady]);
       const isActive = () => isRouteActive;
+      const seriesAtOnce = Number(appConfig?.backgroundSeriesMetadataAtOnce) || undefined;
 
       if (!hasImageDisplaySet(displaySetService.getActiveDisplaySets())) {
         // Nothing to show in those series: wait for the others.
-        await startWithLimit(staged.remaining, isActive);
+        await startWithLimit(staged.remaining, isActive, seriesAtOnce);
         applyHangingProtocol();
         return;
       }
 
       applyHangingProtocol();
-      void startWithLimit(staged.remaining, isActive).then(() => {
+      void startWithLimit(staged.remaining, isActive, seriesAtOnce).then(() => {
         if (isRouteActive) {
           fillEmptyViewports(servicesManager);
         }
@@ -214,7 +224,7 @@ export async function defaultRouteInit(
       }
     });
 
-    await Promise.allSettled(allPromises).then(applyHangingProtocol);
+    await Promise.allSettled([...allPromises, preferencesReady]).then(applyHangingProtocol);
     const backgroundCount = loadSeriesMetadataOnDemand
       ? loadSeriesMetadataOnDemandBackgroundCount
       : 0;

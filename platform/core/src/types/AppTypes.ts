@@ -201,6 +201,7 @@ declare global {
       workerColorJpegDecode?: boolean;
       /** Image series whose metadata is loaded before the first image shows (0 = all). */
       initialSeriesMetadataCount?: number;
+      backgroundSeriesMetadataAtOnce?: number;
       /** US cine: wait for decoded frames (true) or play on with empty frames (false, default). */
       cineBuffer?: {
         waitForFrames?: boolean;
