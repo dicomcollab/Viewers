@@ -641,16 +641,12 @@ function getViewerProxyWadoUriRoot() {
   return `${String(RIS_API_BASE).replace(/\/$/, '')}/api/v1/viewer/wadouri`;
 }
 
+/**
+ * DICOMweb always uses Med-PACS. Share / external / demo viewer-access JWTs
+ * (aud: med-pacs) are Bearer credentials for the PACS API.
+ * RIS is used only to mint those tokens and to check share-link expiry.
+ */
 function usesViewerAccessProxy() {
-  if (isShareLinkMode() && getShareLinkAccessToken()) {
-    return true;
-  }
-  if (isExternalViewerRoute() && getExternalViewerAccessToken()) {
-    return true;
-  }
-  if (isDemoRoute() && getDemoViewerAccessJwt()) {
-    return true;
-  }
   return false;
 }
 
@@ -797,7 +793,7 @@ function getShareLinkBasicToken() {
 }
 
 /**
- * Bearer token for viewer-access proxy (share / external / demo). Session cookie JWT for normal login.
+ * Bearer token for PACS DICOMweb: share / external / demo viewer-access JWT, or session cookie JWT.
  */
 function getViewerAccessBearerToken() {
   if (isShareLinkMode()) {
@@ -948,7 +944,7 @@ function applyArchivedStudyDicomWebRoots(config, context) {
   return config;
 }
 
-/** Proxy roots first (share/demo), then archived Cool WADO rewrite when archived=1. */
+/** Keep PACS DICOMweb roots, then rewrite WADO to Cool archive when archived=1. */
 function applyMedPacsDicomWebRoots(config, context) {
   config = applyProxyAwareDicomWebRoots(config);
   return applyArchivedStudyDicomWebRoots(config, context);
@@ -2501,7 +2497,7 @@ function getClinicalDicomWebDataSources() {
       namespace: '@ohif/extension-default.dataSourcesModule.dicomweb',
       sourceName: 'demo',
       configuration: {
-        friendlyName: 'Demo PACS (viewer-access proxy)',
+        friendlyName: 'Demo PACS',
         name: 'Demo PACS',
         wadoUriRoot: MED_PACS_DICOMWEB_API_ROOT,
         qidoRoot: MED_PACS_DICOMWEB_API_ROOT,

@@ -142,6 +142,10 @@ function resolvePacsRouteBaseUrl(rawUrl?: string): string | undefined {
   const routePrefix = pacsIntegration === 'azurepacs' ? 'dicomservice' : 'api';
 
   const trimmed = rawUrl.replace(/\/+$/, '');
+  // Only rewrite Med-PACS / Azure DICOM roots. Leave wadouri, sample servers, and other hosts unchanged.
+  if (!/\/(api|dicomservice|v\d+)$/i.test(trimmed)) {
+    return trimmed;
+  }
   const domainBase = trimmed.replace(/\/(api|dicomservice|v\d+)$/i, '');
 
   return `${domainBase}/${routePrefix}`;
