@@ -2,3 +2,16 @@ body {
   overscroll-behavior: none;
   touch-action: none;
 }
+
+/*
+ * To draw a thumbnail, Cornerstone (renderToCanvasGPU) appends a hidden 256px box
+ * to <body>. Left in the normal position it sits below the viewer and makes the
+ * page taller than the window, so scrolling the study panel to a series also
+ * scrolled the page: the whole viewer jumped up, then back when the box was removed.
+ * A fixed box keeps its size but never adds to the page height.
+ */
+[viewport-id-for-remove] {
+  position: fixed !important;
+  top: 0;
+  left: 0;
+}
