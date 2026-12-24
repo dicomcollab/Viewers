@@ -351,38 +351,6 @@ const MED_PACS_ARCHIVE_DICOMWEB_WADOURI_ROOT = getBuildEnv(
   ''
 );
 
-/**
- * PACS servers with HTTP/2 turned on (Azure App Service > Configuration > HTTP version 2.0).
- * Many downloads share one connection there, so the viewer runs more at once. HTTP/1.1 allows
- * about 6 connections per server: more downloads would only make the image on screen wait.
- * Add a server only once DevTools > Network > Protocol shows "h2" for it.
- */
-const HTTP2_PACS_HOSTS = [
-  'app-medpacs-dicomcloudapi-dev-gagpajdea0d4dqbk.eastus-01.azurewebsites.net',
-];
-
-function getUrlOrigin(url) {
-  try {
-    return new URL(url).origin;
-  } catch (_) {
-    return '';
-  }
-}
-
-const PACS_ORIGIN = getUrlOrigin(MED_PACS_DICOMWEB_API_ROOT);
-const PACS_USES_HTTP2 = HTTP2_PACS_HOSTS.some(host => PACS_ORIGIN === `https://${host}`);
-
-/** Open the PACS connection while the viewer is still starting, so the first request does not wait for it. */
-function preconnectToPacs() {
-  if (!PACS_ORIGIN || typeof document === 'undefined' || !document.head) return;
-  const link = document.createElement('link');
-  link.rel = 'preconnect';
-  link.href = PACS_ORIGIN;
-  link.crossOrigin = 'anonymous';
-  document.head.appendChild(link);
-}
-preconnectToPacs();
-
 let _cachedAzurePacsToken = null;
 
 function getAzurePacsToken() {
@@ -2616,8 +2584,6 @@ window.config = {
   // Image series loaded before the first images show; 4 fills a 2×2 page. The other series
   // follow in the background, a few at a time. 0 = wait for every series.
   initialSeriesMetadataCount: 4,
-  // How many of those background series load at the same time.
-  backgroundSeriesMetadataAtOnce: PACS_USES_HTTP2 ? 8 : 3,
   // Only for a hanging protocol with its own minSeriesLoaded: remaining series to load (0 = all).
   loadSeriesMetadataOnDemandBackgroundCount: 5,
   /**
@@ -2644,9 +2610,9 @@ window.config = {
     // Download the whole open study in the background without a click (until maxCacheFraction).
     autoDownloadStudy: true,
     // Concurrent prefetch requests, including ones still running from before a page change.
-    // HTTP/1.1: 5 leaves one of the browser's ~6 connections for the image on screen.
-    maxNumPrefetchRequests: PACS_USES_HTTP2 ? 20 : 5,
-    maxPrefetchWhenActiveLoading: PACS_USES_HTTP2 ? 16 : 4,
+    // 5 leaves one of the browser's ~6 HTTP/1.1 connections for the image on screen.
+    maxNumPrefetchRequests: 5,
+    maxPrefetchWhenActiveLoading: 4,
     maxPrefetchWhilePlaying: 3,
     // Look-ahead: the next 4 display sets (one 2×2 page) after the active one…
     displaySetsCount: 4,
@@ -2671,10 +2637,10 @@ window.config = {
   },
   // In-order US clip downloads. Kept at/under HTTP/1.1's ~6 connections per host so
   // original-DICOM frames do not queue large bodies ahead of the frames on screen.
-  // More on a PACS with HTTP/2 (see HTTP2_PACS_HOSTS).
+  // Raise only when DevTools > Network > Protocol shows "h2".
   usClipBuffer: {
-    maxInFlightPerClip: PACS_USES_HTTP2 ? 4 : 3,
-    maxInFlightTotal: PACS_USES_HTTP2 ? 12 : 6,
+    maxInFlightPerClip: 3,
+    maxInFlightTotal: 6,
   },
   // While viewports wait for their first image (page change, study open), prefetch pauses
   // and clips download one frame each; capped so a stuck tile cannot block them for good.
@@ -2683,11 +2649,10 @@ window.config = {
   },
   // Browser HTTP/1.1 ≈ 6 connections per host; original-DICOM responses are large.
   // Higher numbers only buffer more downloads in memory ahead of on-screen frames.
-  // More on a PACS with HTTP/2 (see HTTP2_PACS_HOSTS).
   maxNumRequests: {
-    interaction: PACS_USES_HTTP2 ? 12 : 8,
-    thumbnail: PACS_USES_HTTP2 ? 8 : 4,
-    prefetch: PACS_USES_HTTP2 ? 20 : 5,
+    interaction: 8,
+    thumbnail: 4,
+    prefetch: 5,
   },
   /**
    * Studies opened from MedPacsLocalCache (dicomjson ?url=http://127.0.0.1:17890/...).
