@@ -199,6 +199,15 @@ declare global {
       };
       /** Cloud studies: decode color JPEG frames inside DICOM (ultrasound) in workers. */
       workerColorJpegDecode?: boolean;
+      /**
+       * Cloud clips loaded as stored: show them while they download, straight from storage.
+       * Single images: many in one answer of the PACS (imageBundles).
+       */
+      cloudFileStreaming?: {
+        enabled?: boolean;
+        directStorage?: boolean;
+        imageBundles?: boolean;
+      };
       /** Image series whose metadata is loaded before the first image shows (0 = all). */
       initialSeriesMetadataCount?: number;
       /** US cine: wait for decoded frames (true) or play on with empty frames (false, default). */

@@ -16,12 +16,16 @@ function ViewportOrientationMarkers({
   servicesManager,
   orientationMarkers = ['top', 'left'],
 }: withAppTypes) {
-  const [cameraModifiedTime, setCameraModifiedTime] = useState(0);
+  const [cameraDirection, setCameraDirection] = useState('');
   const { isViewportBackgroundLight: isLight } = useViewportRendering(viewportId);
   const { cornerstoneViewportService } = servicesManager.services;
 
   useEffect(() => {
-    const cameraModifiedListener = () => setCameraModifiedTime(Date.now());
+    // Cine reports the camera again with every picture; only a new direction changes the markers.
+    const cameraModifiedListener = evt => {
+      const { viewUp, viewPlaneNormal, flipHorizontal, flipVertical } = evt.detail.camera;
+      setCameraDirection([viewUp, viewPlaneNormal, flipHorizontal, flipVertical].join());
+    };
     element.addEventListener(Enums.Events.CAMERA_MODIFIED, cameraModifiedListener);
 
     return () => {
@@ -30,7 +34,7 @@ function ViewportOrientationMarkers({
   }, [element]);
 
   const markers = useMemo(() => {
-    if (!viewportData || cameraModifiedTime === 0) {
+    if (!viewportData || !cameraDirection) {
       return '';
     }
 
@@ -89,7 +93,7 @@ function ViewportOrientationMarkers({
         <div className="orientation-marker-value">{markers[m]}</div>
       </div>
     ));
-  }, [viewportData, imageSliceData, cameraModifiedTime, orientationMarkers, element, isLight]);
+  }, [viewportData, imageSliceData, cameraDirection, orientationMarkers, element, isLight]);
 
   return <div className="ViewportOrientationMarkers select-none">{markers}</div>;
 }

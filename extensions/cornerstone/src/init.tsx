@@ -77,6 +77,8 @@ import {
   initUsClipBuffering,
 } from './utils/usClipBufferStore';
 import { initViewportDemandCoordinator } from './utils/viewportDemandCoordinator';
+import { getCloudFileStats } from './utils/cloudFiles/cloudFileStore';
+import { getImageBundleStats } from './utils/cloudFiles/imageBundleStore';
 import { configureCineBufferPolicy } from './utils/cineBufferPolicy';
 import {
   configureCloudColorDecode,
@@ -85,6 +87,7 @@ import {
 import { installPerfDebugHandle, registerPerfSnapshotProvider } from './utils/viewerPerfMetrics';
 import { installTileDiagnostics } from './utils/tileDiagnostics';
 import patchStackViewportDestroyedGuard from './utils/patchStackViewportDestroyedGuard';
+import presetColorPixelRange from './utils/presetColorPixelRange';
 import { isAbortedImageLoadError, toHttpLoadFailure } from './utils/isAbortedImageLoadError';
 import {
   installMemoryPressureManager,
@@ -137,6 +140,7 @@ export default async function init({
   });
 
   patchStackViewportDestroyedGuard();
+  presetColorPixelRange();
   installRenderLoopGuard();
 
   // For debugging e2e tests that are failing on CI
@@ -332,6 +336,8 @@ export default async function init({
     return { running: { ...(pool.numRequests ?? {}) }, queued };
   });
   registerPerfSnapshotProvider('clipBuffer', getClipBufferStats);
+  registerPerfSnapshotProvider('cloudFiles', getCloudFileStats);
+  registerPerfSnapshotProvider('imageBundles', getImageBundleStats);
   registerPerfSnapshotProvider('studyPrefetcher', () =>
     servicesManager.services.studyPrefetcherService?.getStats?.()
   );

@@ -44,7 +44,7 @@ import {
 } from '@ohif/extension-default';
 import { isCineClipRunning } from '../../utils/cineClipStateUtils';
 import { getCineWaitingForFrame } from '../../utils/cineFrameWaitStore';
-import { getCinePlayhead, subscribeCinePlayhead } from '../../utils/cinePlayheadStore';
+import { getCinePlayhead, subscribeCinePlayheadDisplay } from '../../utils/cinePlayheadStore';
 import { isViewportClipBuffering } from '../../utils/usClipBufferStore';
 import {
   getAliveViewport,
@@ -799,7 +799,10 @@ function WrappedCinePlayer({
         return;
       }
 
-      refreshStackCineFrame();
+      // A clip on its timeline reports through the playhead (see below).
+      if (!getCinePlayhead(viewportId)) {
+        refreshStackCineFrame();
+      }
 
       const { viewports } = viewportGridService.getState();
       const displaySetUid = viewports.get(viewportId)?.displaySetInstanceUIDs?.[0];
@@ -855,17 +858,21 @@ function WrappedCinePlayer({
     }
 
     refreshStackCineInfo();
-    const frameIntervalId = window.setInterval(refreshStackCineFrame, 80);
+    const frameIntervalId = window.setInterval(() => {
+      if (!getCinePlayhead(viewportId)) {
+        refreshStackCineFrame();
+      }
+    }, 80);
     const fullIntervalId = window.setInterval(refreshStackCineInfo, 1000);
 
     return () => {
       window.clearInterval(frameIntervalId);
       window.clearInterval(fullIntervalId);
     };
-  }, [isPlaying, refreshStackCineFrame, refreshStackCineInfo]);
+  }, [isPlaying, refreshStackCineFrame, refreshStackCineInfo, viewportId]);
 
   useEffect(() => {
-    return subscribeCinePlayhead(id => {
+    return subscribeCinePlayheadDisplay(id => {
       if (id === viewportId) {
         refreshStackCineFrame();
       }

@@ -87,8 +87,15 @@ function getCacheVersion() {
     fs.readdirSync(patchesDir)
       .sort()
       .forEach(name => {
+        const patch = fs.readFileSync(path.join(patchesDir, name), 'utf8');
         hash.update(name);
-        hash.update(fs.readFileSync(path.join(patchesDir, name)));
+        hash.update(patch);
+        // The patched files as they are installed: a patch may be applied after the last build,
+        // and webpack does not look for changes inside node_modules.
+        for (const [, file] of patch.matchAll(/^\+\+\+ b\/(\S+)/gm)) {
+          const installed = path.resolve(__dirname, '..', file);
+          hash.update(fs.existsSync(installed) ? fs.readFileSync(installed) : file);
+        }
       });
     CACHE_KEY_FILES.forEach(file => hash.update(fs.readFileSync(path.resolve(__dirname, file))));
     return `patches-${hash.digest('hex').slice(0, 16)}`;

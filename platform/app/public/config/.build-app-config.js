@@ -298,7 +298,9 @@ function applyRisAuthSessionFromPostMessage(data) {
     }
   }
 
-  const sessionDataSourceFormat = readDataSourceFormatFromRisPayload(data);
+  const sessionDataSourceFormat = acceptRisSessionDataSourceFormat(
+    readDataSourceFormatFromRisPayload(data)
+  );
   if (sessionDataSourceFormat) {
     mergePreferencesCache({ dataSourceFormat: sessionDataSourceFormat });
     applyDataSourceFormatBeforeAppStart(sessionDataSourceFormat);
@@ -657,16 +659,12 @@ function getViewerProxyWadoUriRoot() {
   return `${String(RIS_API_BASE).replace(/\/$/, '')}/api/v1/viewer/wadouri`;
 }
 
+/**
+ * DICOMweb always uses Med-PACS. Share / external / demo viewer-access JWTs
+ * (aud: med-pacs) are Bearer credentials for the PACS API.
+ * RIS is used only to mint those tokens and to check share-link expiry.
+ */
 function usesViewerAccessProxy() {
-  if (isShareLinkMode() && getShareLinkAccessToken()) {
-    return true;
-  }
-  if (isExternalViewerRoute() && getExternalViewerAccessToken()) {
-    return true;
-  }
-  if (isDemoRoute() && getDemoViewerAccessJwt()) {
-    return true;
-  }
   return false;
 }
 
@@ -813,7 +811,7 @@ function getShareLinkBasicToken() {
 }
 
 /**
- * Bearer token for viewer-access proxy (share / external / demo). Session cookie JWT for normal login.
+ * Bearer token for PACS DICOMweb: share / external / demo viewer-access JWT, or session cookie JWT.
  */
 function getViewerAccessBearerToken() {
   if (isShareLinkMode()) {
@@ -954,6 +952,8 @@ function applyArchivedStudyDicomWebRoots(config, context) {
       enabled: false,
     });
   }
+  // The archive has no image bundles.
+  config.imageBundles = false;
 
   console.log(
     '[ArchiveStudy] archived=1 → wadoRoot=%s wadoUriRoot=%s imageRendering=wadouri (qidoRoot=%s)',
@@ -964,7 +964,7 @@ function applyArchivedStudyDicomWebRoots(config, context) {
   return config;
 }
 
-/** Proxy roots first (share/demo), then archived Cool WADO rewrite when archived=1. */
+/** Keep PACS DICOMweb roots, then rewrite WADO to Cool archive when archived=1. */
 function applyMedPacsDicomWebRoots(config, context) {
   config = applyProxyAwareDicomWebRoots(config);
   return applyArchivedStudyDicomWebRoots(config, context);
@@ -1937,6 +1937,8 @@ function readDataSourceFormatFromRisPayload(data) {
  * Last value confirmed by GET getPreferences, with the cookie value seen at that time.
  * A cookie that can't be overwritten from the viewer (e.g. set on the RIS parent domain)
  * would otherwise keep winning over the newer API value on every load.
+ * `stale`: older values the API value replaced. A RIS tab opened before the change keeps
+ * sending its old value with every AUTH_SESSION message.
  */
 function readVerifiedDataSourceFormat() {
   try {
@@ -1945,6 +1947,7 @@ function readVerifiedDataSourceFormat() {
       return {
         value: parsed.value,
         cookie: typeof parsed.cookie === 'string' ? parsed.cookie : '',
+        stale: Array.isArray(parsed.stale) ? parsed.stale : [],
       };
     }
   } catch (_) {
@@ -1953,25 +1956,58 @@ function readVerifiedDataSourceFormat() {
   return null;
 }
 
-function writeVerifiedDataSourceFormat(value) {
+function writeVerifiedDataSourceFormat(value, olderValues = []) {
   try {
+    const previous = readVerifiedDataSourceFormat();
+    const stale = new Set(olderValues);
+    if (previous) {
+      if (previous.value === value) {
+        previous.stale.forEach(old => stale.add(old));
+      } else {
+        stale.add(previous.value);
+      }
+    }
+    stale.delete(value);
+    stale.delete('');
     localStorage.setItem(
       DATA_SOURCE_FORMAT_VERIFIED_KEY,
-      JSON.stringify({ value, cookie: readDataSourceFormatCookie() })
+      JSON.stringify({ value, cookie: readDataSourceFormatCookie(), stale: [...stale] })
     );
   } catch (_) {
     /* ignore */
   }
 }
 
-/** API-verified value while the cookie is unchanged since verification; otherwise the cookie. */
+/** API-verified value unless the cookie holds one not seen before; the API check then confirms it. */
 function getPreferredDataSourceFormat() {
   const cookieValue = readDataSourceFormatCookie();
   const verified = readVerifiedDataSourceFormat();
-  if (verified && verified.cookie === cookieValue) {
+  if (
+    verified &&
+    (!cookieValue || verified.cookie === cookieValue || verified.stale.includes(cookieValue))
+  ) {
     return verified.value;
   }
   return cookieValue;
+}
+
+/** Values RIS sent to this page in AUTH_SESSION messages. */
+const _risSessionDataSourceFormats = new Set();
+let _dataSourceFormatVerifiedOnThisPage = false;
+
+/**
+ * The data source of an AUTH_SESSION message, or the API-verified one when the message holds a
+ * value that was already replaced (the message has also written it to the cookie: put it back).
+ */
+function acceptRisSessionDataSourceFormat(value) {
+  if (!value) return value;
+  _risSessionDataSourceFormats.add(value);
+  const verified = readVerifiedDataSourceFormat();
+  if (!verified || verified.value === value) return value;
+  if (!_dataSourceFormatVerifiedOnThisPage && !verified.stale.includes(value)) return value;
+  setUserPreferenceCookie('dataSourceFormat', verified.value);
+  writeVerifiedDataSourceFormat(verified.value, [value]);
+  return verified.value;
 }
 
 function getAppStartupDataSourceName() {
@@ -2041,10 +2077,12 @@ function applyDataSourceFormatPreference(format) {
   const value = normalizeDataSourceFormat(format);
   if (!value) return;
 
-  if (readDataSourceFormatCookie() !== value) {
+  const previousCookie = readDataSourceFormatCookie();
+  if (previousCookie !== value) {
     setUserPreferenceCookie('dataSourceFormat', value);
   }
-  writeVerifiedDataSourceFormat(value);
+  writeVerifiedDataSourceFormat(value, [previousCookie, ..._risSessionDataSourceFormats]);
+  _dataSourceFormatVerifiedOnThisPage = true;
   mergePreferencesCache({ dataSourceFormat: value });
   mergePreferencesApiData({ dataSourceFormat: value });
 
@@ -2099,6 +2137,43 @@ async function syncDataSourcePreferenceFromApi() {
   }
 }
 
+/**
+ * Studies the user switched to the original data source because the PACS could not serve them in
+ * the preferred format (written by dataSource406Fallback.js in the cornerstone extension):
+ * { [StudyInstanceUIDs]: { from, to, at } }. Opening or reloading such a study with the source
+ * that failed goes straight to the one that works. The saved preference is not changed.
+ */
+function applyRememberedStudyDataSource() {
+  try {
+    const { pathname, search, hash } = window.location;
+    let studyKey = '';
+    for (const [key, value] of new URLSearchParams(search)) {
+      if (key.toLowerCase() === 'studyinstanceuids') studyKey = value;
+    }
+    if (!studyKey) return;
+    const remembered = JSON.parse(localStorage.getItem('ohifStudyDataSourceFallback') || '{}')[
+      studyKey
+    ];
+    if (!remembered || !remembered.to) return;
+    const known = window.config.dataSources.some(ds => ds.sourceName === remembered.to);
+    const explicit = getExplicitRouteDataSourceName();
+    if (!known || (explicit || window.config.defaultDataSourceName) !== remembered.from) return;
+
+    const segments = pathname.split('/').filter(Boolean);
+    const index = segments.lastIndexOf(remembered.from);
+    if (index !== -1) {
+      segments[index] = remembered.to;
+    } else if (!explicit && segments[segments.length - 1] === 'viewer') {
+      segments.push(remembered.to);
+    } else {
+      return;
+    }
+    window.history.replaceState(window.history.state, '', `/${segments.join('/')}${search}${hash}`);
+  } catch (_) {
+    /* ignore */
+  }
+}
+
 function getDefaultDataSourceName() {
   // Archived Cool studies: prefer full-DICOM wadouri source (no frame blobs in archive).
   if (isArchivedStudyFromUrl()) {
@@ -2122,7 +2197,7 @@ function getDefaultDataSourceName() {
     console.log(`Using cached default data source: ${resolved}`);
     return resolved;
   }
-  const defaultName = PACS_INTEGRATION === 'azurepacs' ? 'dicomweb' : 'localviewer-image-jpeg';
+  const defaultName = PACS_INTEGRATION === 'azurepacs' ? 'dicomweb' : ORIGINAL_SYNTAX_DATA_SOURCE;
   console.log(`Using fallback default data source: ${defaultName}`);
   return defaultName;
 }
@@ -2328,6 +2403,23 @@ function getClinicalDicomWebDataSources() {
         wadoRoot: MED_PACS_DICOMWEB_API_ROOT,
         qidoSupportsIncludeField: true,
         imageRendering: 'wadouri',
+        // Lossy JPEG and RLE clips (ultrasound) come as their original file, as in Original Quality:
+        // a page of four clips needs several hundred previews, and one request for each of them
+        // cannot keep up. A JPEG file is about as small as its previews; an RLE file is bigger, but
+        // still ready sooner. Everything else stays previews.
+        instanceTransferSyntax: {
+          enabled: true,
+          acceptType: 'application/dicom',
+          transferSyntaxes: [
+            '1.2.840.10008.1.2.4.50', // JPEG baseline
+            '1.2.840.10008.1.2.4.51', // JPEG extended
+            '1.2.840.10008.1.2.5', // RLE lossless
+          ],
+          multiframeOnly: true,
+          fallbackType: 'image/jpeg',
+        },
+        // Previews of single images: many in one answer (cloudFileStreaming.imageBundles).
+        imageBundles: true,
         thumbnailRendering: 'wadouri',
         enableStudyLazyLoad: true,
         supportsFuzzyMatching: false,
@@ -2357,6 +2449,13 @@ function getClinicalDicomWebDataSources() {
         wadoRoot: MED_PACS_DICOMWEB_API_ROOT,
         qidoSupportsIncludeField: true,
         imageRendering: 'wadouri',
+        // Compressed clips load as in Original Quality: the same file, but it plays while it
+        // downloads. Single images and uncompressed clips stay as they are.
+        instanceTransferSyntax: {
+          enabled: true,
+          acceptType: 'application/dicom',
+          multiframeOnly: true,
+        },
         thumbnailRendering: 'wadouri',
         enableStudyLazyLoad: true,
         supportsFuzzyMatching: false,
@@ -2385,6 +2484,15 @@ function getClinicalDicomWebDataSources() {
         qidoSupportsIncludeField: true,
         // Use WADO-RS image retrieval so requests go through /studies/.../series/.../instances/.../frames/{FrameList}.
         imageRendering: 'wadors',
+        // Clips come as their compressed original file, as in Original Quality: one uncompressed
+        // frame is 2 to 4 MB, a clip several hundred MB. Single images stay uncompressed frames.
+        instanceTransferSyntax: {
+          enabled: true,
+          acceptType: 'application/dicom',
+          multiframeOnly: true,
+        },
+        // Single images that are stored uncompressed: many in one answer, packed without loss.
+        imageBundles: true,
         thumbnailRendering: 'wadors',
         enableStudyLazyLoad: true,
         supportsFuzzyMatching: false,
@@ -2435,6 +2543,9 @@ function getClinicalDicomWebDataSources() {
           enabled: true,
           acceptType: 'application/dicom',
         },
+        // Single images that are stored uncompressed (CT, MR, X-ray): many in one answer, packed
+        // without loss (cloudFileStreaming.imageBundles).
+        imageBundles: true,
         onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
@@ -2442,7 +2553,7 @@ function getClinicalDicomWebDataSources() {
       namespace: '@ohif/extension-default.dataSourcesModule.dicomweb',
       sourceName: 'demo',
       configuration: {
-        friendlyName: 'Demo PACS (viewer-access proxy)',
+        friendlyName: 'Demo PACS',
         name: 'Demo PACS',
         wadoUriRoot: MED_PACS_DICOMWEB_API_ROOT,
         qidoRoot: MED_PACS_DICOMWEB_API_ROOT,
@@ -2498,8 +2609,10 @@ window.config = {
   dicomApiRoot: MED_PACS_DICOMWEB_API_ROOT,
   // JWT session auth via cookie (see getKeyImagesAuthHeader) — no Basic credentials in client config.
   // risReportUrl: `${RIS_PORTAL_ORIGIN}/report`,
-  // some windows systems have issues with more than 3 web workers
-  maxNumberOfWebWorkers: 3,
+  // Decode workers, at most CPU threads - 1. Lower to 3 if a Windows PC has trouble with more.
+  maxNumberOfWebWorkers: 6,
+  // Color JPEG frames inside DICOM files (ultrasound): decode in workers, not on the main thread.
+  workerColorJpegDecode: true,
   // below flag is for performance reasons, but it might not work for all servers
   showWarningMessageForCrossOrigin: true,
   showCPUFallbackMessage: true,
@@ -2522,9 +2635,12 @@ window.config = {
     autoPlay: true,
     syncMode: 'syncPlayback',
   },
-  // Load only first series metadata on init; load other series when user clicks (requires enableStudyLazyLoad on data source).
+  // Show the first images before the metadata of every series is loaded (requires enableStudyLazyLoad on data source).
   loadSeriesMetadataOnDemand: true,
-  // When loadSeriesMetadataOnDemand is true, load this many series in background so thumbnails appear (0 = none).
+  // Image series loaded before the first images show; 4 fills a 2×2 page. The other series
+  // follow in the background, a few at a time. 0 = wait for every series.
+  initialSeriesMetadataCount: 4,
+  // Only for a hanging protocol with its own minSeriesLoaded: remaining series to load (0 = all).
   loadSeriesMetadataOnDemandBackgroundCount: 5,
   /**
    * Browser-side image cache (IndexedDB) so reopening a study / reloading the page
@@ -2540,6 +2656,23 @@ window.config = {
     maxAgeDays: 7,
   },
   /**
+   * Cloud studies: the files that data sources load as they are stored (instanceTransferSyntax).
+   * enabled: a clip shows its first picture while the rest still downloads, and the background
+   * download keeps the files compressed in memory (sized from the computer).
+   * directStorage: read the files straight from Azure storage with
+   * the short-lived links of the PACS (studyFileLinks setting there, plus a CORS rule for this
+   * address on the storage account); without them they come through the PACS.
+   * imageBundles: single images (CT, MR, X-ray, previews) of the data sources with
+   * `imageBundles: true` come many in one answer, packed without loss (imageBundles setting of
+   * the PACS). An older PACS has none: then every image has its own request, as before.
+   * enabled: false = download and parse every file completely first, as before.
+   */
+  cloudFileStreaming: {
+    enabled: true,
+    directStorage: true,
+    imageBundles: true,
+  },
+  /**
    * Whole DICOM files kept in memory to decode frames from (original-syntax instances,
    * WADO-URI). Not part of the decoded-image cache budget; past this size the files of
    * clips that are not on screen are released (their decoded frames stay).
@@ -2547,8 +2680,13 @@ window.config = {
   dicomFileCacheMaxSizeMB: 512,
   studyPrefetcher: {
     enabled: true,
+    // Download the whole open study in the background without a click (until maxCacheFraction).
+    autoDownloadStudy: true,
     // Concurrent prefetch requests, including ones still running from before a page change.
-    maxNumPrefetchRequests: 3,
+    // 5 leaves one of the browser's ~6 HTTP/1.1 connections for the image on screen.
+    maxNumPrefetchRequests: 5,
+    maxPrefetchWhenActiveLoading: 4,
+    maxPrefetchWhilePlaying: 3,
     // Look-ahead: the next 4 display sets (one 2×2 page) after the active one…
     displaySetsCount: 4,
     // …first 30 frames each (enough to show it and start its cine). "Download study" loads
@@ -2563,6 +2701,8 @@ window.config = {
   // US cine. waitForFrames false: play on at the clip FPS; a frame not downloaded yet shows
   // empty and appears on a later loop. true: start (and resume after running dry) only on
   // decoded frames, about startSeconds of playback, between minStartFrames and maxStartFrames.
+  // A cloud clip whose file is still arriving (cloudFileStreaming) always waits like this, for its
+  // frames to arrive.
   cineBuffer: {
     waitForFrames: false,
     startSeconds: 0.75,
@@ -2587,22 +2727,46 @@ window.config = {
   maxNumRequests: {
     interaction: 8,
     thumbnail: 4,
-    prefetch: 2,
+    prefetch: 5,
   },
   /**
    * Studies opened from MedPacsLocalCache (dicomjson ?url=http://127.0.0.1:17890/...).
-   * Files are on this PC, so load the whole study in the background instead of one
-   * 2×2 page. Cloud studies keep the values above. enabled: false = same as cloud.
-   * maxCacheFraction keeps prefetch inside half of the decoded-image cache.
+   * Files are on this PC. Cloud studies keep the values above. enabled: false = same as cloud.
    */
   localCachePerformance: {
     enabled: true,
     hosts: ['127.0.0.1:17890', 'localhost:17890'],
+    // JPEG Baseline color (e.g. US): decode with createImageBitmap instead of base64 data URLs
+    // (patches/@cornerstonejs+dicom-image-loader+4.9.1.patch). Cloud studies are not affected.
+    fastJpegColorDecode: true,
+    // Color JPEG frames (ultrasound) decode in a pool of workers (the viewer stays responsive),
+    // clips on screen keep every worker busy, background prefetch prepares only the start of
+    // the neighbouring pages (pagePrefetch), memory is sized from this PC, and timings go to
+    // the Local Cache service log. false = previous release: whole-study prefetch
+    // (studyPrefetcher below) and decoding on the main thread.
+    fastDecodePipeline: true,
+    // Decode workers. 0 = from this PC: CPU threads - 1, between 2 and 8.
+    decodeWorkers: 0,
+    // Ask the Local Cache service for this PC's CPU and memory (browsers report at most 8 GB).
+    // PCs with 12 GB or more then keep more frames and prepare more of the next pages.
+    useClientProfile: true,
+    // Page timings in the Local Cache service log ([VIEWER] lines: study UID and numbers only).
+    telemetry: true,
+    // With fastDecodePipeline, applied over studyPrefetcher: the first frames of each display
+    // set of the next page and of the previous page (a page = the layout, e.g. 2×2).
+    // Clip limits follow the worker count; to fix them add usClipBuffer: { maxInFlightTotal, … }.
+    pagePrefetch: {
+      order: 'page',
+      pagesAhead: 1,
+      maxImagesPerDisplaySetToPrefetch: 8,
+      prefetchAllSeries: false,
+    },
     maxNumRequests: {
       interaction: 8,
       thumbnail: 6,
       prefetch: 6,
     },
+    // maxCacheFraction keeps prefetch inside half of the decoded-image cache.
     studyPrefetcher: {
       maxNumPrefetchRequests: 6,
       prefetchAllSeries: true,
@@ -2898,6 +3062,8 @@ window.config = {
   //   },
   // },
 };
+
+applyRememberedStudyDataSource();
 
 // Verify the data source against RIS (shares the page's single getPreferences request).
 syncDataSourcePreferenceFromApi();

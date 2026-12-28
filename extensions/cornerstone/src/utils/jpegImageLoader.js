@@ -9,6 +9,7 @@ import { ensureImagePreScale } from './ensureImagePreScale.js';
 import { handleJpegLoader406, isUnsupportedFormatStatus } from './dataSource406Fallback.js';
 import { buildJpegUrlFromImageId } from './jpegWadoUriUtils';
 import { decodeJpegInWorker } from './jpegDecodeWorkerPool';
+import { loadBundledPreview } from './cloudFiles/bundledImageLoader';
 import { getWadoUriFileCacheUrl } from './wadoUriCacheUrl';
 import {
   getPersistentCachedArrayBuffer,
@@ -509,7 +510,7 @@ function requestJpegBlob(jpegUrl, { imageId, onProgress } = {}) {
   };
 }
 
-function loadJPEGImage(imageId) {
+export function loadJPEGImage(imageId, options) {
   const jpegUrl = buildJpegUrlFromImageId(imageId);
   let cancelled = false;
   let cancelRequest = () => {};
@@ -518,7 +519,8 @@ function loadJPEGImage(imageId) {
     dispatchJPEGLoadProgress(imageId, 0, true);
 
     const cacheKey = toPersistentImageCacheKey(jpegUrl);
-    let jpegBlob = await getPersistentCachedBlob(cacheKey);
+    let jpegBlob =
+      (await getPersistentCachedBlob(cacheKey)) ?? (await loadBundledPreview(imageId, options));
 
     if (!jpegBlob) {
       if (cancelled) {
@@ -611,9 +613,9 @@ function wrapDicomwebLoaderForJpeg() {
       ? loadDicomwebImageWithPersistentCache
       : null;
 
-  imageLoader.registerImageLoader('dicomweb', imageId => {
+  imageLoader.registerImageLoader('dicomweb', (imageId, options) => {
     if (isJpegWadoUriImageId(imageId)) {
-      return loadJPEGImage(toDicomwebJpegImageId(imageId));
+      return loadJPEGImage(toDicomwebJpegImageId(imageId), options);
     }
     if (!dicomwebLoader) {
       throw new Error(`No DICOM loader available for imageId: ${imageId}`);

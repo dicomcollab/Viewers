@@ -40,7 +40,11 @@ const CHANNEL_NAME = 'ohif-viewer-memory';
 
 type ChannelMessage = { type: 'visible' | 'pressure'; tabId: string };
 
-type MemoryStateListener = (state: { trimmedForHiddenTab: boolean }) => void;
+type MemoryStateListener = (state: {
+  trimmedForHiddenTab: boolean;
+  /** Hidden while another viewer tab is in use (or ran out of memory). */
+  behindOtherViewer: boolean;
+}) => void;
 
 type CachedImageEntry = {
   imageId: string;
@@ -60,6 +64,7 @@ let growCeiling = MIN_VISIBLE_BUDGET;
 let deviceGrowCeiling = MIN_VISIBLE_BUDGET;
 let protectedImageIdsProvider: (() => Map<string, number>) | null = null;
 let trimmedForHiddenTab = false;
+let behindOtherViewer = false;
 let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null;
 let restoreTimer: ReturnType<typeof setTimeout> | null = null;
 let ceilingRecoveryTimer: ReturnType<typeof setInterval> | null = null;
@@ -286,7 +291,7 @@ function runRestoreCallbacks(): void {
 function notifyListeners(): void {
   listeners.forEach(listener => {
     try {
-      listener({ trimmedForHiddenTab });
+      listener({ trimmedForHiddenTab, behindOtherViewer });
     } catch {
       // A listener must not break the others.
     }
@@ -341,10 +346,15 @@ function onChannelMessage(event: MessageEvent<ChannelMessage>): void {
   if (!message || message.tabId === tabId || document.visibilityState !== 'hidden') {
     return;
   }
+  const wasBehind = behindOtherViewer;
+  behindOtherViewer = true;
   if (message.type === 'pressure') {
     trimHiddenTab(HIDDEN_BUDGET_UNDER_PRESSURE, 'another viewer tab ran out of memory');
   } else if (message.type === 'visible') {
     trimHiddenTab(HIDDEN_BUDGET, 'another viewer tab is in front');
+  }
+  if (!wasBehind) {
+    notifyListeners();
   }
 }
 
@@ -369,6 +379,7 @@ function onVisibilityChange(): void {
 
   if (trimmedForHiddenTab) {
     trimmedForHiddenTab = false;
+    behindOtherViewer = false;
     notifyListeners();
   }
 

@@ -40,28 +40,57 @@ function getManager(): DataSetCacheManager | null {
   );
 }
 
-/** File URL prefixes of the frames on screen (WADO-RS instance URL or WADO-URI file URL). */
-function getOnScreenFilePrefixes(): string[] {
-  const prefixes: string[] = [];
+type ViewportWithImages = {
+  getCurrentImageId?: () => string | undefined;
+  getImageIds?: () => string[];
+  /** Only for stacks. */
+  getTargetImageIdIndex?: () => number;
+};
+
+/** Calls `visit` for every viewport that shows an image. */
+function forEachImageOnScreen(visit: (imageId: string, viewport: ViewportWithImages) => void) {
   try {
     getRenderingEngines().forEach(engine => {
       if (engine.hasBeenDestroyed) {
         return;
       }
       engine.getViewports().forEach(viewport => {
-        const imageId = (viewport as { getCurrentImageId?: () => string }).getCurrentImageId?.();
-        if (!imageId) {
-          return;
+        const imageId = (viewport as ViewportWithImages).getCurrentImageId?.();
+        if (imageId) {
+          visit(imageId, viewport as ViewportWithImages);
         }
-        const url = imageId.replace(/^[a-z-]+:/i, '');
-        const framesAt = url.indexOf('/frames/');
-        prefixes.push(framesAt === -1 ? url.replace(/&frame=\d+/i, '') : url.slice(0, framesAt));
       });
     });
   } catch {
     // Rendering engine mid-teardown.
   }
+}
+
+/** Address of the DICOM file of an image: its WADO-RS instance URL or its WADO-URI file URL. */
+function getFilePrefix(imageId: string): string {
+  const url = imageId.replace(/^[a-z-]+:/i, '');
+  const framesAt = url.indexOf('/frames/');
+  return framesAt === -1 ? url.replace(/&frame=\d+/i, '') : url.slice(0, framesAt);
+}
+
+/** File URL prefixes of the frames on screen (WADO-RS instance URL or WADO-URI file URL). */
+function getOnScreenFilePrefixes(): string[] {
+  const prefixes: string[] = [];
+  forEachImageOnScreen(imageId => prefixes.push(getFilePrefix(imageId)));
   return prefixes;
+}
+
+/** Images a viewport can scroll through, and which one it shows or will show next. */
+export type StackOnScreen = { imageIds: string[]; index: number };
+
+function getStacksOnScreen(): StackOnScreen[] {
+  const stacks: StackOnScreen[] = [];
+  forEachImageOnScreen((imageId, viewport) => {
+    const imageIds = viewport.getImageIds?.() ?? [];
+    const index = viewport.getTargetImageIdIndex?.() ?? imageIds.indexOf(imageId);
+    stacks.push(imageIds[index] ? { imageIds, index } : { imageIds: [imageId], index: 0 });
+  });
+  return stacks;
 }
 
 function releaseFile(manager: DataSetCacheManager, uri: string): void {
@@ -149,6 +178,9 @@ function setDataSetCacheBudgetMB(maxSizeMB: number): void {
 
 export {
   getDataSetCacheBudgetMB,
+  getFilePrefix,
+  getOnScreenFilePrefixes,
+  getStacksOnScreen,
   installDataSetCacheBudget,
   resetDataSetCacheBudget,
   setDataSetCacheBudgetMB,

@@ -16,6 +16,7 @@ import {
   canShowClipFrame,
   ensureViewportClipBuffered,
   isClipFrameFailed,
+  isViewportClipArriving,
 } from './usClipBufferStore';
 import {
   getCineResumeFrames,
@@ -38,6 +39,27 @@ const SYNC_START_TICK_ID = 'syncStart';
 
 function clampFrameRate(value: number): number {
   return Math.max(FPS_MIN, Math.min(FPS_MAX, Number(value) || FPS_MIN));
+}
+
+/** Here, decoded or not, or failed for good. */
+function isCineFrameHere(imageId: string | undefined): boolean {
+  return canShowClipFrame(imageId) || isClipFrameFailed(imageId);
+}
+
+/**
+ * Whether cine may move on to a frame. Null: it plays on, and a missing frame shows empty.
+ *
+ * A cloud clip that is still arriving always waits, with its last picture, until the next frames
+ * are here. Its first frames often come slower than they play, so playing on would show one
+ * picture and then an empty tile for seconds.
+ */
+export function getCineFrameCheck(
+  viewportId: string | undefined
+): ((imageId: string | undefined) => boolean) | null {
+  if (isCineBufferingEnabled()) {
+    return isCineFramePlayable;
+  }
+  return isViewportClipArriving(viewportId) ? isCineFrameHere : null;
 }
 
 /**
@@ -452,14 +474,18 @@ export function startSyncStartDriver(
     ensureViewportClipBuffered(state.viewportId, imageIds);
 
     const periodMs = 1000 / state.frameRate;
-    const isPlayableIndex = (index: number) => isCineFramePlayable(imageIds[index]);
+    const frameCheck = getCineFrameCheck(state.viewportId);
+    const isPlayableIndex = (index: number) => frameCheck(imageIds[index]);
+    // An arriving clip waits on a picture; from a part that is missing it plays on.
+    const waitForFrames =
+      Boolean(frameCheck) &&
+      (isCineBufferingEnabled() || isPlayableIndex(Math.max(0, state.frameIndex)));
     const holdAt = (index: number) => {
       state.passStartAt = tickNow - Math.max(0, index) * periodMs;
     };
 
-    // With waitForFrames, not enough decoded frames ahead (pass start, or ran
-    // dry): hold the shown frame and keep the pass clock still until they are.
-    const waitForFrames = isCineBufferingEnabled();
+    // Not enough playable frames ahead (pass start, or ran dry): hold the shown
+    // frame and keep the pass clock still until they are.
     const bufferFrom = state.frameIndex < 0 ? 0 : state.frameIndex + 1;
     if (waitForFrames && (state.frameIndex < 0 || state.buffering)) {
       const required =
@@ -502,12 +528,7 @@ export function startSyncStartDriver(
     );
     const ready = isStackFrameReady(imageIds[target]);
 
-    if (
-      waitForFrames &&
-      !ready &&
-      target !== state.frameIndex &&
-      !isClipFrameFailed(imageIds[target])
-    ) {
+    if (waitForFrames && target !== state.frameIndex && !isPlayableIndex(target)) {
       state.buffering = true;
       state.bufferingSince = tickNow;
       countPerf('cineUnderruns');
@@ -566,6 +587,8 @@ export function startSyncStartDriver(
     (!state.advanceInFlight &&
       tickNow - state.passStartAt >= state.frameCount * (1000 / state.frameRate));
 
+  let isPassStart = true;
+
   registerCineTick(SYNC_START_TICK_ID, () => {
     if (driver?.mode !== 'syncStart' || getCineGeneration() !== clipGeneration) {
       return;
@@ -573,7 +596,17 @@ export function startSyncStartDriver(
 
     const tickNow = performance.now();
 
+    // A loop that waits for its first frames holds the others, so all start together.
+    if (isPassStart && viewportStates.some(state => getCineFrameCheck(state.viewportId))) {
+      viewportStates.forEach(state => {
+        state.passStartAt = tickNow;
+      });
+    }
+
     viewportStates.forEach(state => advanceTile(state, tickNow));
+    isPassStart =
+      isPassStart &&
+      viewportStates.some(state => state.buffering && state.frameIndex < 0 && !state.inactive);
 
     if (!viewportStates.every(state => isPassFinished(state, tickNow))) {
       return;
@@ -586,6 +619,7 @@ export function startSyncStartDriver(
       state.playheadReady = true;
       state.buffering = false;
     });
+    isPassStart = true;
   });
 
   driver = {

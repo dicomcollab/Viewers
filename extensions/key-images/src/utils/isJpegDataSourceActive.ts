@@ -21,13 +21,17 @@ function getConfiguredDefaultDataSourceName(): string {
   );
 }
 
-export function isJpegDataSourceActive(extensionManager?: ExtensionManagerLike): boolean {
+/** The open study really comes from the JPEG data source, not only by the address or the default. */
+export function isJpegDataSourceOpen(extensionManager?: ExtensionManagerLike): boolean {
   const activeDataSourceName = normalizeDataSourceName(
     extensionManager?.activeDataSourceName ||
       extensionManager?.getActiveDataSourceDefinition?.()?.sourceName
   );
+  return activeDataSourceName === JPEG_DATA_SOURCE;
+}
 
-  if (activeDataSourceName === JPEG_DATA_SOURCE) {
+export function isJpegDataSourceActive(extensionManager?: ExtensionManagerLike): boolean {
+  if (isJpegDataSourceOpen(extensionManager)) {
     return true;
   }
 

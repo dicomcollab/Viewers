@@ -6,6 +6,15 @@ import {
   toPersistentImageCacheKey,
 } from './persistentImageCache';
 import { getImageRequestGeneration } from './imageRequestSession';
+import { extractDicomPart10 } from './dicomPart10';
+import { loadJPEGImage } from './jpegImageLoader';
+import { decodeFrame, isForScreen, loadBundledImage } from './cloudFiles/bundledImageLoader';
+import {
+  getCloudFrameCount,
+  getWholeCloudFile,
+  requestCloudFrame,
+} from './cloudFiles/cloudFileStore';
+import { isOutOfMemoryError } from './memoryPressure';
 
 /**
  * WADO-RS in the instance's stored (original) transfer syntax.
@@ -14,8 +23,15 @@ import { getImageRequestGeneration } from './imageRequestSession';
  * decompressed copies. Asked with
  *   Accept: multipart/related; type=application/dicom; transfer-syntax=<(0002,0010)>
  * it answers with the whole instance as a DICOM file in that syntax. The file is
- * downloaded once per instance, parsed, and every frame is decoded from it in the
- * image-loader workers. Any failure falls back to the regular frame request.
+ * downloaded once per instance and every frame is decoded from it in the image-loader
+ * workers. Any failure falls back to the regular frame request (or a JPEG, see fallbackType).
+ *
+ * With appConfig.cloudFileStreaming the frames are shown while the file is still arriving,
+ * and the file can come straight from Azure storage (cloudFiles/cloudFileStore.ts). Without
+ * it the whole file is downloaded and parsed first.
+ *
+ * Single images that are stored uncompressed (CT, MR, X-ray) come many in one answer, packed for
+ * the way (cloudFiles/imageBundleStore.ts), when the data source and the PACS have bundles.
  *
  * Data source config:
  *   instanceTransferSyntax: {
@@ -24,6 +40,9 @@ import { getImageRequestGeneration } from './imageRequestSession';
  *     instancePath: '/frames/1',         // appended to .../instances/{sop} for the file request
  *     transferSyntaxes: [...],           // optional allow-list (defaults below)
  *     modalities: ['US'],                // optional, all modalities when omitted
+ *     multiframeOnly: true,              // optional, clips only; single images use the default
+ *     fallbackType: 'image/jpeg',        // optional, frames of an instance the PACS cannot give
+ *                                        // as a file; default: the frame as it is stored
  *   }
  */
 
@@ -56,9 +75,15 @@ const SYNTAX_DISABLE_AFTER_FAILURES = 3;
 const ACCEPT_PARAM = 'ohifOriginalSyntaxAccept';
 
 const fallbackInstances = new Set();
+/** Files only the image loader's own parser can split into frames. */
+const unstreamableInstances = new Set();
+/** File request per clip (null: not streamed). Every frame asks for it, so it is remembered. */
+const streamedClips = new Map();
 const failuresBySyntax = new Map();
 const disabledSyntaxes = new Set();
 const warned = new Set();
+/** Active data source config; null while files are not streamed. */
+let getStreamingSourceConfig = null;
 
 function warnOnce(key, ...args) {
   if (warned.has(key)) {
@@ -133,6 +158,10 @@ function getOriginalSyntaxRequest(sourceConfig, imageId) {
     }
   }
 
+  if (config.multiframeOnly && !(Number(firstValue(instance?.NumberOfFrames)) > 1)) {
+    return null;
+  }
+
   const acceptType = config.acceptType || 'application/dicom';
 
   return {
@@ -149,6 +178,7 @@ function markInstanceFallback({ instanceKey, transferSyntaxUID }, reason) {
   }
 
   fallbackInstances.add(instanceKey);
+  streamedClips.clear();
 
   const failures = (failuresBySyntax.get(transferSyntaxUID) ?? 0) + 1;
   failuresBySyntax.set(transferSyntaxUID, failures);
@@ -186,80 +216,6 @@ function describeFailure(reason) {
   return error?.message || String(error);
 }
 
-function indexOfCrlfCrlf(bytes, limit) {
-  const end = Math.min(bytes.length - 3, limit);
-  for (let i = 0; i < end; i += 1) {
-    if (bytes[i] === 13 && bytes[i + 1] === 10 && bytes[i + 2] === 13 && bytes[i + 3] === 10) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function lastIndexOfBytes(bytes, pattern, minIndex) {
-  for (let i = bytes.length - pattern.length; i >= minIndex; i -= 1) {
-    let match = true;
-    for (let j = 0; j < pattern.length; j += 1) {
-      if (bytes[i + j] !== pattern[j]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function latin1Decode(bytes) {
-  let text = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    text += String.fromCharCode(bytes[i]);
-  }
-  return text;
-}
-
-function latin1Encode(text) {
-  const bytes = new Uint8Array(text.length);
-  for (let i = 0; i < text.length; i += 1) {
-    bytes[i] = text.charCodeAt(i) & 0xff;
-  }
-  return bytes;
-}
-
-function isDicomPart10(bytes, offset) {
-  return (
-    bytes.length > offset + 132 &&
-    bytes[offset + 128] === 0x44 && // D
-    bytes[offset + 129] === 0x49 && // I
-    bytes[offset + 130] === 0x43 && // C
-    bytes[offset + 131] === 0x4d // M
-  );
-}
-
-/** The DICOM file inside a single-part multipart response (or the raw body), else null. */
-function extractDicomPart10(arrayBuffer) {
-  const bytes = new Uint8Array(arrayBuffer);
-
-  if (isDicomPart10(bytes, 0)) {
-    return arrayBuffer;
-  }
-
-  const headerEnd = indexOfCrlfCrlf(bytes, 4096);
-  if (headerEnd === -1 || !isDicomPart10(bytes, headerEnd + 4)) {
-    return null;
-  }
-
-  const offset = headerEnd + 4;
-  const boundary = latin1Decode(bytes.subarray(0, headerEnd))
-    .split('\r\n')
-    .find(line => line.startsWith('--'));
-  const end = boundary ? lastIndexOfBytes(bytes, latin1Encode(`\r\n${boundary}`), offset) : -1;
-
-  return arrayBuffer.slice(offset, end === -1 ? bytes.length : end);
-}
-
 function createInstanceFileRequest(request) {
   const { fileUrl, accept, transferSyntaxUID } = request;
   const separator = fileUrl.includes('?') ? '&' : '?';
@@ -268,6 +224,11 @@ function createInstanceFileRequest(request) {
   );
 
   return async (_uri, imageId) => {
+    const streamed = getWholeCloudFile(request.instanceKey);
+    if (streamed) {
+      return streamed;
+    }
+
     const cached = await getPersistentCachedArrayBuffer(cacheKey);
 
     if (cached) {
@@ -358,28 +319,112 @@ function loadFrameFromOriginalInstance(imageId, options, request, fallbackLoader
   };
 }
 
+/** One frame as soon as it has arrived; the rest of its file keeps downloading. */
+function loadFrameFromStreamedFile(imageId, options, request, fallbackLoader) {
+  const generation = getImageRequestGeneration();
+  const startedAt = Date.now();
+
+  const promise = requestCloudFrame(request, getFrameIndex(imageId), {
+    imageId,
+    onScreen: isForScreen(options),
+  })
+    .then(({ bytes, transferSyntaxUID }) =>
+      decodeFrame(imageId, bytes, transferSyntaxUID, options, startedAt)
+    )
+    .catch(reason => {
+      // Study switched, connection lost, out of memory: fail this frame; the next request retries.
+      if (
+        generation !== getImageRequestGeneration() ||
+        ['released', 'network'].includes(reason?.kind) ||
+        isOutOfMemoryError(reason)
+      ) {
+        throw reason;
+      }
+      if (reason?.kind === 'layout') {
+        unstreamableInstances.add(request.instanceKey);
+        return loadFrameFromOriginalInstance(imageId, options, request, fallbackLoader).promise;
+      }
+      markInstanceFallback(request, describeFailure(reason));
+      return fallbackLoader(imageId, options).promise;
+    });
+
+  return { promise, cancelFn: undefined };
+}
+
+/**
+ * File request of the clip (more than one frame) this frame belongs to, for the background
+ * download of whole files. Null for single images and everything that is not streamed.
+ */
+function getStreamedClip(imageId) {
+  const sourceConfig = getStreamingSourceConfig?.();
+  if (!sourceConfig?.instanceTransferSyntax?.enabled) {
+    return null;
+  }
+  const instanceKey = getInstanceKey(imageId);
+  if (unstreamableInstances.has(instanceKey)) {
+    return null;
+  }
+  if (!streamedClips.has(instanceKey)) {
+    const instance = getInstanceMetadata(imageId);
+    if (!instance) {
+      return null;
+    }
+    streamedClips.set(
+      instanceKey,
+      Number(firstValue(instance.NumberOfFrames)) > 1
+        ? getOriginalSyntaxRequest(sourceConfig, imageId)
+        : null
+    );
+  }
+  return streamedClips.get(instanceKey);
+}
+
+function isStreamedFrameDownloaded(imageId) {
+  return getFrameIndex(imageId) < getCloudFrameCount(getInstanceKey(imageId));
+}
+
+/** The background could not use a file: its frames are loaded another way from now on. */
+function onStreamedFileFailed(instanceKey, error) {
+  const request = streamedClips.get(instanceKey);
+  if (error?.kind === 'layout') {
+    unstreamableInstances.add(instanceKey);
+  } else if (error?.kind === 'refused' && request) {
+    markInstanceFallback(request, describeFailure(error));
+  }
+}
+
 /**
  * Route `wadors:` frames of instances stored in a compressed syntax through the
  * whole-instance original-syntax download. Must run after dicomImageLoader.init().
  */
-function registerOriginalSyntaxWadorsLoader(getSourceConfig) {
+function registerOriginalSyntaxWadorsLoader(getSourceConfig, { streamFiles = false } = {}) {
   const wadorsLoader = dicomImageLoader?.wadors?.loadImage;
 
   if (typeof wadorsLoader !== 'function' || !dicomImageLoader?.wadouri?.dataSetCacheManager) {
     return;
   }
 
+  getStreamingSourceConfig = streamFiles ? getSourceConfig : null;
+
   imageLoader.registerImageLoader('wadors', (imageId, options = {}) => {
     let request = null;
+    let frameLoader = wadorsLoader;
     try {
-      request = getOriginalSyntaxRequest(getSourceConfig(), imageId);
+      const sourceConfig = getSourceConfig();
+      if (sourceConfig?.instanceTransferSyntax?.fallbackType === 'image/jpeg') {
+        frameLoader = loadJPEGImage;
+      }
+      request = getOriginalSyntaxRequest(sourceConfig, imageId);
     } catch {
       request = null;
     }
 
-    return request
-      ? loadFrameFromOriginalInstance(imageId, options, request, wadorsLoader)
-      : wadorsLoader(imageId, options);
+    if (!request) {
+      return loadBundledImage(imageId, options, frameLoader) ?? frameLoader(imageId, options);
+    }
+    return streamFiles && !unstreamableInstances.has(request.instanceKey)
+      ? loadFrameFromStreamedFile(imageId, options, request, frameLoader)
+      : loadFrameFromOriginalInstance(imageId, options, request, frameLoader);
   });
 }
 
@@ -391,6 +436,8 @@ function getOriginalSyntaxAcceptFromParams(params) {
 /** Study switch: failures of the previous study must not send the next one to transfer-syntax=*. */
 function resetOriginalSyntaxState() {
   fallbackInstances.clear();
+  unstreamableInstances.clear();
+  streamedClips.clear();
   failuresBySyntax.clear();
   disabledSyntaxes.clear();
   warned.clear();
@@ -398,8 +445,12 @@ function resetOriginalSyntaxState() {
 
 export {
   DEFAULT_TRANSFER_SYNTAXES,
+  getFrameIndex,
   getOriginalSyntaxAcceptFromParams,
   getOriginalSyntaxRequest,
+  getStreamedClip,
+  isStreamedFrameDownloaded,
+  onStreamedFileFailed,
   registerOriginalSyntaxWadorsLoader,
   resetOriginalSyntaxState,
 };

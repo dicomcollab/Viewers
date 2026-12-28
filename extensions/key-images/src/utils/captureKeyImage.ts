@@ -3,7 +3,7 @@ import {
   fetchJpegBlobFromImageId,
   isJpegWadoUriImageId,
 } from '@ohif/extension-cornerstone';
-import { isJpegDataSourceActive } from './isJpegDataSourceActive';
+import { isJpegDataSourceActive, isJpegDataSourceOpen } from './isJpegDataSourceActive';
 
 type CaptureKeyImageOptions = {
   imageId?: string;
@@ -39,6 +39,11 @@ function shouldUseOriginalJpeg(
   imageId: string | undefined,
   extensionManager?: CaptureKeyImageOptions['extensionManager']
 ): imageId is string {
+  // Quick Preview loads clips as their original file; their key images stay the JPEG of the PACS.
+  if (imageId?.startsWith('wadors:')) {
+    return isJpegDataSourceOpen(extensionManager);
+  }
+
   if (!imageId || !isDicomWebImageId(imageId)) {
     return false;
   }

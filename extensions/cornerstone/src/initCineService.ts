@@ -3,7 +3,7 @@ import { utilities } from '@cornerstonejs/tools';
 import { getSyncedViewports } from './utils/cineSyncUtils';
 import {
   createSyncFollowerFrameCheck,
-  isCineFramePlayable,
+  getCineFrameCheck,
   isCinePlaybackManaged,
   validateSyncPlaybackDriver,
 } from './utils/usCineSyncPlaybackDriver';
@@ -52,6 +52,8 @@ import { syncUsViewportGridToReviewOrder } from './utils/usBatchNavigationUtils'
 export const DEFAULT_FRAME_STEP = 4;
 export const STEP_INTERVAL_MS = 400;
 const FPS_MAX = 90;
+/** A clip that waits for its download keeps a clean picture this long before it says so. */
+const QUIET_WAIT_MS = 3000;
 const liveClipCleanups = new Map<string, () => void>();
 
 function getEventImageId(evt: Event): string | undefined {
@@ -182,7 +184,7 @@ function startLiveStackClip(
     playheadIndex = index;
   };
 
-  // Holding on the shown frame until enough frames after it are decoded.
+  // Holding on the shown frame until enough frames after it are playable.
   let buffering = false;
   let bufferingSince = 0;
 
@@ -201,7 +203,8 @@ function startLiveStackClip(
     }
     playheadReady = true;
     setCinePlayhead(viewportId, { index, total, ready: true });
-    if (missingIndex >= 0) {
+    const isQuiet = !isCineBufferingEnabled() && now - bufferingSince < QUIET_WAIT_MS;
+    if (missingIndex >= 0 && !isQuiet) {
       setCineWaitingForFrame(viewportId, {
         imageIndex: missingIndex,
         imageId: imageIds[missingIndex],
@@ -229,29 +232,29 @@ function startLiveStackClip(
     now: number
   ) => {
     const total = imageIds.length;
-    // As the sync master, the followers' matching frames must be decoded too.
+    const frameCheck = getCineFrameCheck(viewportId);
+    // As the sync master, the followers' matching frames must be playable too.
     // Built on first use: most ticks never check a new frame.
     let followersPlayable: ReturnType<typeof createSyncFollowerFrameCheck> | undefined;
     const isPlayableIndex = (index: number) => {
-      if (!isCineFramePlayable(imageIds[index])) {
+      if (!frameCheck(imageIds[index])) {
         return false;
       }
       if (followersPlayable === undefined) {
-        followersPlayable = createSyncFollowerFrameCheck(
-          servicesManager,
-          viewportId,
-          isCineFramePlayable
-        );
+        followersPlayable = createSyncFollowerFrameCheck(servicesManager, viewportId, frameCheck);
       }
       return !followersPlayable || followersPlayable(index, total);
     };
     const stepsPerSecond = 1000 / periodMs;
-
-    const waitForFrames = isCineBufferingEnabled();
+    const isStart = timelineBase < 0 || playheadIndex >= total;
+    // An arriving clip waits on a picture; from a part that is missing it plays on.
+    const waitForFrames =
+      Boolean(frameCheck) &&
+      (isCineBufferingEnabled() || isPlayableIndex(isStart ? currentIndex : playheadIndex));
 
     // Start (or restart after the stack changed). With waitForFrames, only on a
-    // decoded run of frames, so the bar never walks over frames not there yet.
-    if (timelineBase < 0 || playheadIndex >= total) {
+    // run of playable frames, so the bar never walks over frames not there yet.
+    if (isStart) {
       const buffer = waitForFrames
         ? measureCineBuffer({
             totalFrames: total,
@@ -281,16 +284,18 @@ function startLiveStackClip(
 
     // Ran dry: stay on the shown frame (clock stopped) until enough follow it.
     if (buffering) {
-      const buffer = measureCineBuffer({
-        totalFrames: total,
-        fromIndex: (playheadIndex + frameStep) % total,
-        frameStep,
-        required: getCineResumeFrames(stepsPerSecond, total, frameStep),
-        isPlayableIndex,
-      });
+      const buffer = waitForFrames
+        ? measureCineBuffer({
+            totalFrames: total,
+            fromIndex: (playheadIndex + frameStep) % total,
+            frameStep,
+            required: getCineResumeFrames(stepsPerSecond, total, frameStep),
+            isPlayableIndex,
+          })
+        : null;
 
       rebaseTimeline(playheadIndex, periodMs, now);
-      if (buffer.ready < buffer.needed) {
+      if (buffer && buffer.ready < buffer.needed) {
         enterBuffering(playheadIndex, total, imageIds, buffer.firstMissing, now, false);
         return;
       }
@@ -746,8 +751,10 @@ function initCineService(servicesManager: AppTypes.ServicesManager) {
     const run = () => {
       // Paging suppression is time-bounded; wait it out rather than spending
       // retries, or a slow page change ends with tiles that never autoplay.
+      // It ends early once a cloud page is shown.
       if (shouldSuppressCineAutoplay()) {
-        ensureTimer = window.setTimeout(run, getCineAutoplaySuppressRemainingMs() + 50);
+        const delay = Math.min(100, getCineAutoplaySuppressRemainingMs() + 50);
+        ensureTimer = window.setTimeout(run, delay);
         return;
       }
 

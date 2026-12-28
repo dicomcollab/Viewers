@@ -20,6 +20,32 @@ export function normalizeJpegImageId(imageId) {
   return imageId;
 }
 
+/** Implicit, explicit and big endian, deflated: the pixels are not compressed. */
+const UNCOMPRESSED_TRANSFER_SYNTAX = /^1\.2\.840\.10008\.1\.2(\.1|\.1\.99|\.2)?$/;
+
+function firstValue(value) {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+/**
+ * With `instanceTransferSyntax` in the data source a compressed clip loads as its original file,
+ * whatever single images use: one request per picture cannot keep up with a playing clip.
+ * `transferSyntaxes` there limits it to clips in these syntaxes.
+ */
+function isClipLoadedAsFile(config, instance) {
+  const { enabled, transferSyntaxes } = config?.instanceTransferSyntax ?? {};
+  if (!enabled || !(Number(firstValue(instance.NumberOfFrames)) > 1)) {
+    return false;
+  }
+
+  const transferSyntaxUID = String(
+    firstValue(instance.TransferSyntaxUID ?? instance.AvailableTransferSyntaxUID) ?? ''
+  ).trim();
+  return Array.isArray(transferSyntaxes)
+    ? transferSyntaxes.includes(transferSyntaxUID)
+    : Boolean(transferSyntaxUID) && !UNCOMPRESSED_TRANSFER_SYNTAX.test(transferSyntaxUID);
+}
+
 function buildInstanceWadoUrl(config, instance) {
   if (!instance) {
     throw new Error('buildInstanceWadoUrl: instance is required');
@@ -81,7 +107,10 @@ export default function getImageId({ instance, frame, config, thumbnail = false 
 
   const renderingAttr = thumbnail ? 'thumbnailRendering' : 'imageRendering';
 
-  if (!config || !config[renderingAttr] || config[renderingAttr] === 'wadouri') {
+  if (
+    !isClipLoadedAsFile(config, instance) &&
+    (!config || !config[renderingAttr] || config[renderingAttr] === 'wadouri')
+  ) {
     if (!config || !config.wadoUriRoot) {
       console.warn('getImageId: config or wadoUriRoot is missing');
       return;

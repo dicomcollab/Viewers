@@ -6,6 +6,19 @@ import {
   eventTarget,
   EVENTS as csEvents,
 } from '@cornerstonejs/core';
+import { getBundledImage } from './utils/cloudFiles/bundledImages';
+import { setBackgroundFiles, setBackgroundFilesListener } from './utils/cloudFiles/cloudFileStore';
+import {
+  isBundledImageDownloaded,
+  setBackgroundImages,
+  setBundledImagesListener,
+} from './utils/cloudFiles/imageBundleStore';
+import {
+  getStreamedClip,
+  isStreamedFrameDownloaded,
+  onStreamedFileFailed,
+} from './utils/instanceTransferSyntax';
+import { onCloudFramesArrived } from './utils/usClipBufferStore';
 
 const { Events } = Enums;
 
@@ -33,6 +46,37 @@ function initStudyPrefetcherService(servicesManager: AppTypes.ServicesManager) {
       return cache.getMaxCacheSize();
     },
   };
+
+  // Cloud studies: clips come as whole files, single images many in one answer. Both stay
+  // compressed in memory.
+  studyPrefetcherService.fileDownloader = {
+    getFileKey: imageId =>
+      getBundledImage(imageId)?.key ?? getStreamedClip(imageId)?.instanceKey ?? null,
+    isFrameDownloaded: imageId =>
+      isBundledImageDownloaded(imageId) || isStreamedFrameDownloaded(imageId),
+    setBackgroundFiles: imageIds => {
+      setBackgroundImages(imageIds.map(getBundledImage).filter(Boolean));
+      setBackgroundFiles(imageIds.map(getStreamedClip).filter(Boolean));
+    },
+  };
+  setBundledImagesListener({
+    onImages: keys => studyPrefetcherService.notifyFileFrames(...keys),
+    onFailed: keys => studyPrefetcherService.notifyFileFailed(...keys),
+    onMemoryFull: () => studyPrefetcherService.notifyFileMemoryFull(),
+    onRemoved: keys => studyPrefetcherService.notifyFileRemoved(...keys),
+  });
+  setBackgroundFilesListener({
+    onFrames: fileKey => {
+      studyPrefetcherService.notifyFileFrames(fileKey);
+      onCloudFramesArrived(fileKey);
+    },
+    onFailed: (fileKey, error) => {
+      onStreamedFileFailed(fileKey, error);
+      studyPrefetcherService.notifyFileFailed(fileKey);
+    },
+    onMemoryFull: () => studyPrefetcherService.notifyFileMemoryFull(),
+    onRemoved: fileKey => studyPrefetcherService.notifyFileRemoved(fileKey),
+  });
 
   eventTarget.addEventListener(csEvents.IMAGE_CACHE_IMAGE_REMOVED, (evt: CustomEvent) => {
     const imageId = evt?.detail?.imageId;

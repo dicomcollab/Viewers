@@ -2,10 +2,13 @@ import {
   getCineControlViewportId,
   getCineDisplaySetFromViewport,
   getViewportEnabledElement,
+  isUsMultiframeDisplaySet,
 } from './cineSyncUtils';
 import {
   getAliveViewport,
   getViewportFrameIndex,
+  getViewportStackKey,
+  hasViewportPaintedFirstImage,
   recoverLayoutStackViewports,
   setViewportFrameIndexById,
 } from './safeViewportFrameUtils';
@@ -23,8 +26,16 @@ import {
   getUsFrameDistributionPageInfo,
 } from './usFrameDistributionUtils';
 import { bumpCineGeneration } from './cineClipStateUtils';
-import { shouldSuppressCineAutoplay, suppressCineAutoplay } from './cineAutoplaySuppress';
-import { snapshotUsLayoutInstanceFrames } from './usInstanceFrameState';
+import {
+  endCineAutoplaySuppress,
+  shouldSuppressCineAutoplay,
+  suppressCineAutoplay,
+} from './cineAutoplaySuppress';
+import { getStreamedClip } from './instanceTransferSyntax';
+import {
+  hasPendingUsInstanceFrameRestore,
+  snapshotUsLayoutInstanceFrames,
+} from './usInstanceFrameState';
 import { beginViewportNavigation } from './viewportDemandCoordinator';
 import { eventTarget, EVENTS } from '@cornerstonejs/core';
 import { utils } from '@ohif/core';
@@ -41,6 +52,12 @@ let pendingInstanceBatch: {
   batchStart: number;
   at: number;
 } | null = null;
+
+/** The clips of the page that was requested last. */
+let requestedClips: { viewportId: string; displaySetInstanceUID: string }[] = [];
+
+/** A page turn will still start the clips itself, even if another page was requested since. */
+let isResumePending = false;
 
 function getPendingInstanceBatchStart(studyUid: string, batchSize: number): number | null {
   if (
@@ -305,6 +322,7 @@ function stopCineOnViewports(servicesManager: AppTypes.ServicesManager, viewport
   snapshotUsLayoutInstanceFrames(servicesManager);
   bumpCineGeneration();
   suppressCineAutoplay(2200);
+  requestedClips = [];
 
   viewportIds.forEach(viewportId => {
     cineService.setCine({ id: viewportId, isPlaying: false });
@@ -330,13 +348,59 @@ function scheduleLayoutRecover(servicesManager: AppTypes.ServicesManager): void 
   });
 }
 
+/**
+ * Every clip of the new page shows its first picture, so playing may start before the paging
+ * suppression ends. Cloud clips only: while frames are missing they wait on a picture, other
+ * clips would show empty frames.
+ */
+function isCloudPageShown(servicesManager: AppTypes.ServicesManager): boolean {
+  const { cornerstoneViewportService } = servicesManager.services;
+
+  return (
+    requestedClips.length > 0 &&
+    requestedClips.every(({ viewportId, displaySetInstanceUID }) => {
+      const viewport = getAliveViewport(cornerstoneViewportService, viewportId);
+      const firstImageId = getViewportStackKey(viewport);
+      const bound = cornerstoneViewportService.getViewportInfo(viewportId)?.getViewportData()
+        ?.data?.[0];
+
+      return (
+        bound?.displaySetInstanceUID === displaySetInstanceUID &&
+        bound.imageIds?.[0] === firstImageId &&
+        Boolean(getStreamedClip(firstImageId)) &&
+        hasViewportPaintedFirstImage(viewport) &&
+        !hasPendingUsInstanceFrameRestore(viewportId)
+      );
+    })
+  );
+}
+
+/** Autoplay, which waits for the end of the paging suppression, may act once a cloud page is shown. */
+function endSuppressWhenCloudPageShown(servicesManager: AppTypes.ServicesManager): void {
+  const shownCheckId = window.setInterval(() => {
+    if (isCloudPageShown(servicesManager)) {
+      endCineAutoplaySuppress();
+    }
+
+    if (!shouldSuppressCineAutoplay()) {
+      window.clearInterval(shownCheckId);
+    }
+  }, 100);
+}
+
 function scheduleCineResumeAfterPaint(
   servicesManager: AppTypes.ServicesManager,
   wasPlaying: boolean
 ): void {
   if (!wasPlaying) {
+    // Paused, or a page of still pictures: nothing to resume here, autoplay decides.
+    if (!isResumePending) {
+      endSuppressWhenCloudPageShown(servicesManager);
+    }
     return;
   }
+
+  isResumePending = true;
 
   const viewportIds = getUsLayoutViewportIds(servicesManager);
   const remaining = new Set(viewportIds);
@@ -350,14 +414,17 @@ function scheduleCineResumeAfterPaint(
     finished = true;
     eventTarget.removeEventListener(EVENTS.IMAGE_RENDERED, onRendered);
     window.clearTimeout(timeoutId);
+    window.clearInterval(shownCheckId);
     recoverLayoutAfterPage(servicesManager);
 
     const resume = () => {
-      if (shouldSuppressCineAutoplay()) {
+      if (shouldSuppressCineAutoplay() && !isCloudPageShown(servicesManager)) {
         window.setTimeout(resume, 200);
         return;
       }
 
+      isResumePending = false;
+      endCineAutoplaySuppress();
       playAllUsViewports(servicesManager);
     };
 
@@ -379,6 +446,11 @@ function scheduleCineResumeAfterPaint(
   eventTarget.addEventListener(EVENTS.IMAGE_RENDERED, onRendered);
 
   const timeoutId = window.setTimeout(finish, 1800);
+  const shownCheckId = window.setInterval(() => {
+    if (isCloudPageShown(servicesManager)) {
+      finish();
+    }
+  }, 100);
 }
 
 function applyFrameBatch(
@@ -419,6 +491,13 @@ function applyInstanceBatch(
       viewportId,
       displaySetInstanceUIDs: [studyDisplaySets[targetIndex].displaySetInstanceUID],
     };
+  });
+
+  requestedClips = orderedViewportIds.flatMap((viewportId, index) => {
+    const displaySet = studyDisplaySets[batchStart + index];
+    return isUsMultiframeDisplaySet(displaySet)
+      ? [{ viewportId, displaySetInstanceUID: displaySet.displaySetInstanceUID }]
+      : [];
   });
 
   if (viewportsToUpdate.length) {

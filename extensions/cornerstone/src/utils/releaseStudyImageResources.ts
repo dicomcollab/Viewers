@@ -3,6 +3,9 @@ import dicomImageLoader from '@cornerstonejs/dicom-image-loader';
 import { abortActiveImageRequests } from './imageRequestSession';
 import { resetOriginalSyntaxState } from './instanceTransferSyntax';
 import { resetDataSetCacheBudget } from './dataSetCacheBudget';
+import { resetCloudFiles } from './cloudFiles/cloudFileStore';
+import { resetImageBundles } from './cloudFiles/imageBundleStore';
+import { resetStudyFileLinks } from './cloudFiles/studyFileLinks';
 
 type WadoUriCaches = {
   dataSetCacheManager?: { purge?: () => void };
@@ -32,6 +35,9 @@ function getStudyKeyFromUrl(): string {
  */
 function releaseStudyImageResources(): void {
   const aborted = abortActiveImageRequests();
+  resetCloudFiles();
+  resetImageBundles();
+  resetStudyFileLinks();
 
   try {
     cache.purgeCache();

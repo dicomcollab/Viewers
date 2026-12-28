@@ -5,7 +5,7 @@ import { ImageScrollbar } from '@ohif/ui-next';
 import { restartPlayingCineClips } from '../../utils/usCinePlaybackUtils';
 import { rememberUsViewportFrame } from '../../utils/usInstanceFrameState';
 import { getAliveViewport, setViewportFrameIndex } from '../../utils/safeViewportFrameUtils';
-import { getCinePlayhead, subscribeCinePlayhead } from '../../utils/cinePlayheadStore';
+import { getCinePlayhead, subscribeCinePlayheadDisplay } from '../../utils/cinePlayheadStore';
 
 function CornerstoneImageScrollbar({
   viewportData,
@@ -105,11 +105,9 @@ function CornerstoneImageScrollbar({
         return;
       }
       try {
-        // During cine the timeline owns the counter; a frame swap finishing
-        // late must not pull it back to an older frame.
-        const playhead = getCinePlayhead(viewportId);
-        if (playhead) {
-          setSliceData(playhead.index, playhead.total);
+        // During cine the timeline owns the counter (see below); a frame swap
+        // finishing late must not pull it back to an older frame.
+        if (getCinePlayhead(viewportId)) {
           return;
         }
         const { imageIndex, newImageIdIndex = imageIndex, imageIdIndex } = event.detail || {};
@@ -138,7 +136,7 @@ function CornerstoneImageScrollbar({
   // still downloading are shown empty and fire no STACK_NEW_IMAGE. When cine
   // stops, fall back to the frame the viewport actually shows.
   useEffect(() => {
-    return subscribeCinePlayhead((id, playhead) => {
+    return subscribeCinePlayheadDisplay((id, playhead) => {
       if (id !== viewportId) {
         return;
       }

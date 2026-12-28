@@ -19,7 +19,13 @@ import {
   subscribeMemoryState,
 } from './memoryPressure';
 import { isInitialFramesPhase, subscribeInitialFramesPhase } from './viewportDemandCoordinator';
-import { selectNextClipFrame } from './selectNextClipFrame';
+import {
+  selectFramesToAwait,
+  selectFrameToDecode,
+  selectNextClipFrame,
+} from './selectNextClipFrame';
+import { getCloudFrameCount } from './cloudFiles/cloudFileStore';
+import { getFrameIndex, getStreamedClip } from './instanceTransferSyntax';
 
 /**
  * In-order download for ultrasound clips: every frame of a displayed US
@@ -49,9 +55,17 @@ type ClipState = {
   /**
    * Downloaded at least once. A full cache evicts frames again, but they come
    * back from the browser / IndexedDB cache in milliseconds, so progress counts them.
+   * Frames of a streamed clip count as soon as they have arrived, decoded or not.
    */
   downloaded: boolean[];
   downloadedCount: number;
+  /**
+   * Original Quality from the cloud: the file downloads as a whole (see cloudFileStore), frame 1
+   * first, and a request only decodes a frame of it.
+   */
+  isStreamed: boolean;
+  /** Frames of a streamed clip that are here, compressed. 0 for all other clips. */
+  arrivedCount: number;
   inFlight: Set<number>;
   attempts: Map<number, number>;
   /** Refetches that do not count as failures: evicted before use, out of memory, stalled. */
@@ -106,6 +120,13 @@ let MAX_IN_FLIGHT_PER_CLIP_WHEN_READY = 2;
  */
 let MAX_IN_FLIGHT_TOTAL_WHILE_PLAYING = 2;
 let MAX_IN_FLIGHT_PER_CLIP_WHILE_PLAYING = 1;
+/** Streamed clips: frames being decoded at the same time, without and with decode workers. */
+const DECODING_ON_MAIN_THREAD = 2;
+let maxDecodingFrames = DECODING_ON_MAIN_THREAD;
+/** Streamed clips: how far ahead of the playhead frames are decoded while the cache is full. */
+const DECODE_LOOKAHEAD_FRAMES = 16;
+/** Streamed clips: requests per clip that wait for the next frames to arrive. */
+const AWAITED_FRAMES_PER_CLIP = 3;
 const PLAYHEAD_PUMP_INTERVAL_MS = 100;
 
 class FrameEvictedError extends Error {
@@ -165,6 +186,8 @@ const clipKeysByImageId = new Map<string, Set<string>>();
 const downloadedImageIds = new Set<string>();
 
 let totalInFlight = 0;
+/** Frames of the clips on screen had to leave the decoded cache, so not all of them fit. */
+let isDecodedCacheFull = false;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let thumbnailsRecheckTimer: ReturnType<typeof setTimeout> | null = null;
 let thumbnailsWaitStartedAt: number | null = null;
@@ -237,9 +260,10 @@ function updateStatus(clip: ClipState): void {
     return;
   }
 
-  const hasPending = clip.downloaded.some(
-    (isDownloaded, index) => !isDownloaded && !clip.failed.has(index)
-  );
+  // The missing frames of a streamed clip come in one download: one that failed stands for all.
+  const hasPending = clip.isStreamed
+    ? !Array.from(clip.failed).some(index => index >= clip.arrivedCount)
+    : clip.downloaded.some((isDownloaded, index) => !isDownloaded && !clip.failed.has(index));
 
   clip.status = !hasPending && clip.inFlight.size === 0 ? 'error' : 'loading';
 }
@@ -338,6 +362,7 @@ function onCacheImageRemoved(evt: Event): void {
 
     clip.ready[index] = false;
     clip.loaded -= 1;
+    isDecodedCacheFull ||= clip.viewers.size > 0;
     updateStatus(clip);
     notify(clip.viewers);
   });
@@ -395,6 +420,7 @@ function bindCacheListener(): void {
   });
   // Tab shown again or memory freed after a failure: clips that gave up start over.
   onMemoryRestore(() => {
+    isDecodedCacheFull = false;
     clips.forEach(clip => {
       if (clip.viewers.size && (clip.status === 'error' || clip.failed.size)) {
         clip.autoRetryRound = 0;
@@ -443,6 +469,8 @@ function createClip(key: string, imageIds: string[]): ClipState {
     loaded,
     downloaded,
     downloadedCount: downloaded.filter(Boolean).length,
+    isStreamed: false,
+    arrivedCount: 0,
     inFlight: new Set(),
     attempts: new Map(),
     evictions: new Map(),
@@ -770,6 +798,100 @@ function updateBackgroundPrefetchPause(): void {
   }
 }
 
+/** Take over what has arrived of the clip's file since the last time. */
+function updateArrivedFrames(clip: ClipState): void {
+  const total = clip.imageIds.length;
+  const file = getStreamedClip(clip.imageIds[0]);
+  clip.isStreamed =
+    Boolean(file) &&
+    file === getStreamedClip(clip.imageIds[total - 1]) &&
+    getFrameIndex(clip.imageIds[total - 1]) === total - 1;
+
+  const arrivedCount = clip.isStreamed ? Math.min(total, getCloudFrameCount(file.instanceKey)) : 0;
+  if (arrivedCount === clip.arrivedCount) {
+    return;
+  }
+  for (let index = clip.arrivedCount; index < arrivedCount; index += 1) {
+    if (!clip.downloaded[index]) {
+      clip.downloaded[index] = true;
+      clip.downloadedCount += 1;
+      downloadedImageIds.add(clip.imageIds[index]);
+    }
+  }
+  clip.arrivedCount = arrivedCount;
+  updateStatus(clip);
+  notify(clip.viewers);
+}
+
+/** More frames of a streamed file are here, also when no request waits for them. */
+function onCloudFramesArrived(instanceKey: string): void {
+  const isOnScreen = Array.from(clips.values()).some(
+    clip => clip.viewers.size && getStreamedClip(clip.imageIds[0])?.instanceKey === instanceKey
+  );
+  if (isOnScreen) {
+    pump();
+  }
+}
+
+/**
+ * Streamed clips: decode the frame that plays soonest, whichever tile it belongs to, so all tiles
+ * start together and none runs ahead at the cost of another. A clip with nothing left to decode
+ * waits for its next frames; that takes no decoder.
+ */
+function pumpStreamedClips(
+  streamedClips: ClipState[],
+  now: number,
+  onRetryPending: (at: number) => void
+): void {
+  // Decoding further ahead in a full cache would only push out frames that play earlier.
+  const lookahead = isDecodedCacheFull ? DECODE_LOOKAHEAD_FRAMES : Infinity;
+  const viewerIndexes = new Map(
+    streamedClips.map(clip => [
+      clip,
+      Array.from(clip.viewers, viewportId => getViewerFrameIndex(viewportId, clip.imageIds.length)),
+    ])
+  );
+  const select = (clip: ClipState) =>
+    selectFrameToDecode(clip, viewerIndexes.get(clip), now, onRetryPending, lookahead);
+
+  let decoding = 0;
+  clips.forEach(clip => {
+    clip.inFlight.forEach(index => {
+      decoding += index < clip.arrivedCount ? 1 : 0;
+    });
+  });
+  const limit = isInitialFramesPhase()
+    ? Math.min(maxDecodingFrames, streamedClips.length)
+    : maxDecodingFrames;
+
+  for (; decoding < limit; decoding += 1) {
+    let next: { clip: ClipState; index: number; framesAhead: number } | null = null;
+    for (const clip of streamedClips) {
+      const frame = select(clip);
+      if (frame && (!next || frame.framesAhead < next.framesAhead)) {
+        next = { clip, ...frame };
+      }
+    }
+    if (!next) {
+      break;
+    }
+    loadFrame(next.clip, next.index);
+  }
+
+  for (const clip of streamedClips) {
+    if (clip.arrivedCount < clip.imageIds.length && !select(clip)) {
+      selectFramesToAwait(
+        clip,
+        viewerIndexes.get(clip),
+        now,
+        onRetryPending,
+        lookahead,
+        AWAITED_FRAMES_PER_CLIP
+      ).forEach(index => loadFrame(clip, index));
+    }
+  }
+}
+
 /**
  * Fill free request slots round-robin across visible clips (one frame per clip
  * per round), so every tile in the layout progresses together. Each clip first
@@ -788,11 +910,24 @@ function pump(): void {
   const onRetryPending = (at: number) => {
     nextRetryAt = Math.min(nextRetryAt, at);
   };
-  const activeClips = Array.from(clips.values()).filter(
-    clip => clip.viewers.size && (clip.status !== 'ready' || clip.loaded < clip.imageIds.length)
+  const visibleClips = Array.from(clips.values()).filter(clip => clip.viewers.size);
+  visibleClips.forEach(updateArrivedFrames);
+  const unfinishedClips = visibleClips.filter(
+    clip => clip.status !== 'ready' || clip.loaded < clip.imageIds.length
   );
+  const streamedClips = unfinishedClips.filter(clip => clip.isStreamed);
+  const activeClips = unfinishedClips.filter(clip => !clip.isStreamed);
+
+  if (streamedClips.length) {
+    pumpStreamedClips(streamedClips, now, onRetryPending);
+  }
 
   if (activeClips.length) {
+    // Requests of streamed clips take no connection, so none of these slots either.
+    let streamedInFlight = 0;
+    clips.forEach(clip => {
+      streamedInFlight += clip.isStreamed ? clip.inFlight.size : 0;
+    });
     const cinePlaying = isAnyVisibleCinePlaying();
     const budget = getClipRequestBudget(activeClips.length, now);
     const fairShare = Math.max(
@@ -803,11 +938,11 @@ function pump(): void {
     for (const perClipLimit of [fairShare, MAX_IN_FLIGHT_PER_CLIP]) {
       let progressed = true;
 
-      while (progressed && totalInFlight < budget) {
+      while (progressed && totalInFlight - streamedInFlight < budget) {
         progressed = false;
 
         for (const clip of activeClips) {
-          if (totalInFlight >= budget) {
+          if (totalInFlight - streamedInFlight >= budget) {
             break;
           }
 
@@ -857,6 +992,7 @@ function releaseViewportClip(viewportId: string): void {
     return;
   }
 
+  isDecodedCacheFull = false;
   const clip = clips.get(key);
   if (clip) {
     clip.viewers.delete(viewportId);
@@ -892,6 +1028,7 @@ function ensureViewportClipBuffered(viewportId: string, imageIds: string[]): boo
       }
     }
 
+    isDecodedCacheFull = false;
     const clip = clips.get(key) ?? createClip(key, imageIds);
     clip.viewers.add(viewportId);
     clip.rankCache = null;
@@ -913,6 +1050,12 @@ function ensureViewportClipBuffered(viewportId: string, imageIds: string[]): boo
 /** True while this viewport's clip is still downloading (not ready, not settled). */
 function isViewportClipBuffering(viewportId: string): boolean {
   return clips.get(clipKeyByViewport.get(viewportId) ?? '')?.status === 'loading';
+}
+
+/** This tile's clip comes as one file (see updateArrivedFrames), neither complete nor failed yet. */
+function isViewportClipArriving(viewportId: string): boolean {
+  const clip = clips.get(clipKeyByViewport.get(viewportId) ?? '');
+  return Boolean(clip?.isStreamed) && clip.status === 'loading';
 }
 
 function getViewportClipProgress(viewportId: string): ClipBufferProgress | null {
@@ -1046,6 +1189,11 @@ function getUsClipBufferConfig(): Required<UsClipBufferConfig> {
   };
 }
 
+/** Frames decoded at the same time for streamed clips; without a value the main thread decodes them. */
+function setMaxDecodingFrames(count = DECODING_ON_MAIN_THREAD): void {
+  maxDecodingFrames = count;
+}
+
 function initUsClipBuffering(servicesManager: AppTypes.ServicesManager): void {
   const { cornerstoneViewportService, viewportGridService, cineService } =
     servicesManager.services;
@@ -1127,6 +1275,7 @@ function clearClipBuffers(): void {
   blockedKeyByViewport.clear();
   clipKeysByImageId.clear();
   downloadedImageIds.clear();
+  isDecodedCacheFull = false;
 
   if (retryTimer) {
     clearTimeout(retryTimer);
@@ -1237,6 +1386,9 @@ export {
   getViewportClipProgress,
   initUsClipBuffering,
   isUsClipViewport,
+  isViewportClipArriving,
   isViewportClipBuffering,
+  onCloudFramesArrived,
   releaseViewportClip,
+  setMaxDecodingFrames,
 };

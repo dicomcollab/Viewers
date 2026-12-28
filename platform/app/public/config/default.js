@@ -934,6 +934,8 @@ function applyArchivedStudyDicomWebRoots(config, context) {
       enabled: false,
     });
   }
+  // The archive has no image bundles.
+  config.imageBundles = false;
 
   console.log(
     '[ArchiveStudy] archived=1 → wadoRoot=%s wadoUriRoot=%s imageRendering=wadouri (qidoRoot=%s)',
@@ -2177,7 +2179,7 @@ function getDefaultDataSourceName() {
     console.log(`Using cached default data source: ${resolved}`);
     return resolved;
   }
-  const defaultName = PACS_INTEGRATION === 'azurepacs' ? 'dicomweb' : 'localviewer-image-jpeg';
+  const defaultName = PACS_INTEGRATION === 'azurepacs' ? 'dicomweb' : ORIGINAL_SYNTAX_DATA_SOURCE;
   console.log(`Using fallback default data source: ${defaultName}`);
   return defaultName;
 }
@@ -2383,6 +2385,23 @@ function getClinicalDicomWebDataSources() {
         wadoRoot: MED_PACS_DICOMWEB_API_ROOT,
         qidoSupportsIncludeField: true,
         imageRendering: 'wadouri',
+        // Lossy JPEG and RLE clips (ultrasound) come as their original file, as in Original Quality:
+        // a page of four clips needs several hundred previews, and one request for each of them
+        // cannot keep up. A JPEG file is about as small as its previews; an RLE file is bigger, but
+        // still ready sooner. Everything else stays previews.
+        instanceTransferSyntax: {
+          enabled: true,
+          acceptType: 'application/dicom',
+          transferSyntaxes: [
+            '1.2.840.10008.1.2.4.50', // JPEG baseline
+            '1.2.840.10008.1.2.4.51', // JPEG extended
+            '1.2.840.10008.1.2.5', // RLE lossless
+          ],
+          multiframeOnly: true,
+          fallbackType: 'image/jpeg',
+        },
+        // Previews of single images: many in one answer (cloudFileStreaming.imageBundles).
+        imageBundles: true,
         thumbnailRendering: 'wadouri',
         enableStudyLazyLoad: true,
         supportsFuzzyMatching: false,
@@ -2412,6 +2431,13 @@ function getClinicalDicomWebDataSources() {
         wadoRoot: MED_PACS_DICOMWEB_API_ROOT,
         qidoSupportsIncludeField: true,
         imageRendering: 'wadouri',
+        // Compressed clips load as in Original Quality: the same file, but it plays while it
+        // downloads. Single images and uncompressed clips stay as they are.
+        instanceTransferSyntax: {
+          enabled: true,
+          acceptType: 'application/dicom',
+          multiframeOnly: true,
+        },
         thumbnailRendering: 'wadouri',
         enableStudyLazyLoad: true,
         supportsFuzzyMatching: false,
@@ -2440,6 +2466,15 @@ function getClinicalDicomWebDataSources() {
         qidoSupportsIncludeField: true,
         // Use WADO-RS image retrieval so requests go through /studies/.../series/.../instances/.../frames/{FrameList}.
         imageRendering: 'wadors',
+        // Clips come as their compressed original file, as in Original Quality: one uncompressed
+        // frame is 2 to 4 MB, a clip several hundred MB. Single images stay uncompressed frames.
+        instanceTransferSyntax: {
+          enabled: true,
+          acceptType: 'application/dicom',
+          multiframeOnly: true,
+        },
+        // Single images that are stored uncompressed: many in one answer, packed without loss.
+        imageBundles: true,
         thumbnailRendering: 'wadors',
         enableStudyLazyLoad: true,
         supportsFuzzyMatching: false,
@@ -2490,6 +2525,9 @@ function getClinicalDicomWebDataSources() {
           enabled: true,
           acceptType: 'application/dicom',
         },
+        // Single images that are stored uncompressed (CT, MR, X-ray): many in one answer, packed
+        // without loss (cloudFileStreaming.imageBundles).
+        imageBundles: true,
         onConfiguration: (config, context) => applyMedPacsDicomWebRoots(config, context),
       },
     },
@@ -2600,6 +2638,23 @@ window.config = {
     maxAgeDays: 7,
   },
   /**
+   * Cloud studies: the files that data sources load as they are stored (instanceTransferSyntax).
+   * enabled: a clip shows its first picture while the rest still downloads, and the background
+   * download keeps the files compressed in memory (sized from the computer).
+   * directStorage: read the files straight from Azure storage with
+   * the short-lived links of the PACS (studyFileLinks setting there, plus a CORS rule for this
+   * address on the storage account); without them they come through the PACS.
+   * imageBundles: single images (CT, MR, X-ray, previews) of the data sources with
+   * `imageBundles: true` come many in one answer, packed without loss (imageBundles setting of
+   * the PACS). An older PACS has none: then every image has its own request, as before.
+   * enabled: false = download and parse every file completely first, as before.
+   */
+  cloudFileStreaming: {
+    enabled: true,
+    directStorage: true,
+    imageBundles: true,
+  },
+  /**
    * Whole DICOM files kept in memory to decode frames from (original-syntax instances,
    * WADO-URI). Not part of the decoded-image cache budget; past this size the files of
    * clips that are not on screen are released (their decoded frames stay).
@@ -2628,6 +2683,8 @@ window.config = {
   // US cine. waitForFrames false: play on at the clip FPS; a frame not downloaded yet shows
   // empty and appears on a later loop. true: start (and resume after running dry) only on
   // decoded frames, about startSeconds of playback, between minStartFrames and maxStartFrames.
+  // A cloud clip whose file is still arriving (cloudFileStreaming) always waits like this, for its
+  // frames to arrive.
   cineBuffer: {
     waitForFrames: false,
     startSeconds: 0.75,

@@ -91,8 +91,7 @@ export function useMobileThumbnailLoader() {
       if (!utilities?.exports?.getCornerstoneLibraries) {
         throw new Error('Cornerstone utilities unavailable for thumbnail');
       }
-      const { cornerstone } = utilities.exports.getCornerstoneLibraries();
-      return getImageSrcFromImageId(cornerstone, imageId);
+      return getImageSrcFromImageId(utilities.exports, imageId);
     },
     [extensionManager]
   );

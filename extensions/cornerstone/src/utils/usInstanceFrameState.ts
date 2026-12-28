@@ -71,6 +71,11 @@ function resolveUsStackInitialImageIndex(displaySet, frameCount?: number): numbe
   return resolveUsInstanceInitialFrameIndex(displaySet, frameCount);
 }
 
+/** The tile is about to go back to the frame it showed last time. */
+function hasPendingUsInstanceFrameRestore(viewportId: string): boolean {
+  return pendingRestoreByViewport.has(viewportId);
+}
+
 function clearPendingUsInstanceFrameRestore(viewportId: string): void {
   const pending = pendingRestoreByViewport.get(viewportId);
 
@@ -163,6 +168,7 @@ function initUsInstanceFrameState(servicesManager: AppTypes.ServicesManager): vo
 }
 
 export {
+  hasPendingUsInstanceFrameRestore,
   initUsInstanceFrameState,
   rememberUsViewportFrame,
   resolveUsStackInitialImageIndex,

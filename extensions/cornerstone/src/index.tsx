@@ -50,6 +50,9 @@ import { useToggleOneUpViewportGridStore } from '@ohif/extension-default';
 import { clearUsInstanceFrameState } from './utils/usInstanceFrameStateStore';
 import { clearClipBuffers } from './utils/usClipBufferStore';
 import { releaseStudyImageResourcesIfStudyChanged } from './utils/releaseStudyImageResources';
+import { getClipPreviewSrc } from './utils/cloudFiles/clipPreview';
+import { prepareImageBundles } from './utils/cloudFiles/imageBundleStore';
+import { requestOpenStudyFileLinks } from './utils/cloudFiles/studyFileLinks';
 import {
   applyLocalCachePerformanceProfile,
   restoreLocalCachePerformanceProfile,
@@ -103,8 +106,11 @@ const cornerstoneExtension: Types.Extensions.Extension = {
    */
   id,
 
-  onModeEnter: ({ servicesManager, commandsManager }: withAppTypes): void => {
+  onModeEnter: ({ servicesManager, commandsManager, extensionManager }: withAppTypes): void => {
     releaseStudyImageResourcesIfStudyChanged();
+    const sourceConfig = extensionManager.getActiveDataSource()?.[0]?.getConfig?.();
+    requestOpenStudyFileLinks(sourceConfig);
+    prepareImageBundles(sourceConfig);
     applyLocalCachePerformanceProfile(servicesManager);
 
     const { cornerstoneViewportService, toolbarService, segmentationService } =
@@ -234,6 +240,7 @@ const cornerstoneExtension: Types.Extensions.Extension = {
             return { cornerstone, cornerstoneTools };
           },
           getEnabledElement,
+          getClipPreviewSrc,
           dicomLoaderService,
         },
       },

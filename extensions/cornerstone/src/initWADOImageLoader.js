@@ -15,6 +15,11 @@ import {
 } from './utils/instanceTransferSyntax';
 import { trackImageRequest } from './utils/imageRequestSession';
 import { installDataSetCacheBudget } from './utils/dataSetCacheBudget';
+import { configureBundledImages } from './utils/cloudFiles/bundledImages';
+import { configureClipPreviews } from './utils/cloudFiles/clipPreview';
+import { configureCloudFiles } from './utils/cloudFiles/cloudFileStore';
+import { configureImageBundles } from './utils/cloudFiles/imageBundleStore';
+import { configureStudyFileLinks } from './utils/cloudFiles/studyFileLinks';
 import {
   handleDataSource406,
   isUnsupportedFormatStatus,
@@ -41,6 +46,17 @@ const getImageCache = () => {
 const originalLoadFileRequest = dicomImageLoader.wadouri.loadFileRequest;
 let isWrapped = false;
 let isXHRIntercepted = false;
+
+/** Login of the image requests: viewer-access token of the page, else the signed-in user. */
+function getLoginHeaders(userAuthenticationService) {
+  const viewerBearer =
+    typeof window !== 'undefined' && typeof window.getViewerAccessBearerToken === 'function'
+      ? window.getViewerAccessBearerToken()
+      : null;
+  return viewerBearer
+    ? { Authorization: `Bearer ${viewerBearer}` }
+    : userAuthenticationService.getAuthorizationHeader();
+}
 
 function dispatchWADORequestProgress(detail) {
   if (typeof window === 'undefined') {
@@ -650,24 +666,15 @@ export default function initWADOImageLoader(
       //TODO should be removed in the future and request emitted by DicomWebDataSource
       const sourceConfig = extensionManager.getActiveDataSource()?.[0].getConfig() ?? {};
 
-      const viewerBearer =
-        typeof window !== 'undefined' &&
-        window.getViewerAccessBearerToken &&
-        typeof window.getViewerAccessBearerToken === 'function'
-          ? window.getViewerAccessBearerToken()
-          : null;
+      const headers = getLoginHeaders(userAuthenticationService);
 
-      let headers;
-      if (viewerBearer) {
-        headers = {
-          Authorization: `Bearer ${viewerBearer}`,
-        };
-      } else {
-        headers = userAuthenticationService.getAuthorizationHeader();
-      }
-
+      // In a WADO-URI source `acceptHeader` ('*/*') is for its WADO-URI requests. A frame of a clip
+      // there (instanceTransferSyntax, when its file cannot be used) is WADO-RS: the PACS refuses
+      // '*/*' for it.
+      const isFrameOfWadoUriSource =
+        sourceConfig.imageRendering === 'wadouri' && /^wadors:/i.test(imageId ?? '');
       const acceptHeader = utils.generateAcceptHeader(
-        sourceConfig.acceptHeader,
+        isFrameOfWadoUriSource ? undefined : sourceConfig.acceptHeader,
         sourceConfig.requestTransferSyntaxUID,
         sourceConfig.omitQuotationForMultipartRequest
       );
@@ -700,9 +707,19 @@ export default function initWADOImageLoader(
 
   // After dicomImageLoader.init — wrap dicomweb: so JPEG WADO-URI is not parsed as DICOM.
   registerJPEGImageLoader();
-  registerOriginalSyntaxWadorsLoader(
-    () => extensionManager.getActiveDataSource()?.[0]?.getConfig?.() ?? {}
-  );
+  const {
+    enabled: streamFiles = false,
+    directStorage = false,
+    imageBundles = false,
+  } = appConfig.cloudFileStreaming ?? {};
+  const getSourceConfig = () => extensionManager.getActiveDataSource()?.[0]?.getConfig?.() ?? {};
+  const getRequestHeaders = () => getLoginHeaders(userAuthenticationService) ?? {};
+  configureCloudFiles({ getRequestHeaders });
+  configureBundledImages({ enabled: streamFiles && imageBundles, getSourceConfig });
+  configureImageBundles({ getRequestHeaders });
+  configureClipPreviews({ getRequestHeaders });
+  configureStudyFileLinks({ enabled: streamFiles && directStorage, getRequestHeaders });
+  registerOriginalSyntaxWadorsLoader(getSourceConfig, { streamFiles });
   installDataSetCacheBudget(appConfig.dicomFileCacheMaxSizeMB);
 
   if (typeof window !== 'undefined') {

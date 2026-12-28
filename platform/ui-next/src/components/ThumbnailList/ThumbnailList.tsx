@@ -2,7 +2,68 @@ import React from 'react';
 import PropTypes from 'prop-types';
 
 import { Thumbnail } from '../Thumbnail';
-import { useDynamicMaxHeight } from '../../hooks/useDynamicMaxHeight';
+
+type ThumbnailHandler = (displaySetInstanceUID: string, event: React.SyntheticEvent) => void;
+
+type ThumbnailItemProps = {
+  thumbnail: Record<string, unknown> & {
+    displaySetInstanceUID: string;
+    componentType?: string;
+    numInstances?: number;
+    dragData?: object;
+  };
+  handlers: React.MutableRefObject<{
+    onThumbnailClick: ThumbnailHandler;
+    onThumbnailDoubleClick: ThumbnailHandler;
+    onClickUntrack: ThumbnailHandler;
+  }>;
+  [prop: string]: unknown;
+};
+
+function isShallowEqual(a: object, b: object): boolean {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.is(a[key], b[key]));
+}
+
+/** `thumbnail` and its `dragData` are new objects in every update of the panel. */
+function isSameThumbnailItem(
+  {
+    thumbnail: { dragData: previousDragData = {}, ...previousThumbnail },
+    ...previousProps
+  }: ThumbnailItemProps,
+  { thumbnail: { dragData: nextDragData = {}, ...nextThumbnail }, ...nextProps }: ThumbnailItemProps
+): boolean {
+  return (
+    isShallowEqual(previousProps, nextProps) &&
+    isShallowEqual(previousThumbnail, nextThumbnail) &&
+    isShallowEqual(previousDragData, nextDragData)
+  );
+}
+
+/**
+ * A thumbnail that is drawn again only when something on it changed. While a study loads the panel
+ * is updated several times per second; drawing all thumbnails each time kept the browser too busy
+ * to decode and play the images. `handlers` is a ref, so the thumbnail always calls the latest ones.
+ */
+const ThumbnailItem = React.memo(function ThumbnailItem({
+  thumbnail,
+  handlers,
+  ...props
+}: ThumbnailItemProps) {
+  const { displaySetInstanceUID, componentType, numInstances, ...rest } = thumbnail;
+  return (
+    <Thumbnail
+      {...rest}
+      {...props}
+      displaySetInstanceUID={displaySetInstanceUID}
+      numInstances={numInstances || 1}
+      thumbnailType={componentType}
+      onClick={event => handlers.current.onThumbnailClick(displaySetInstanceUID, event)}
+      onDoubleClick={event => handlers.current.onThumbnailDoubleClick(displaySetInstanceUID, event)}
+      onClickUntrack={event => handlers.current.onClickUntrack(displaySetInstanceUID, event)}
+    />
+  );
+}, isSameThumbnailItem);
 
 const ThumbnailList = ({
   thumbnails,
@@ -14,8 +75,8 @@ const ThumbnailList = ({
   ThumbnailMenuItems,
   onPrefetchDisplaySet,
 }) => {
-  // Use the dynamic height hook on the parent container
-  const { ref, maxHeight } = useDynamicMaxHeight(thumbnails);
+  const handlers = React.useRef(null);
+  handlers.current = { onThumbnailClick, onThumbnailDoubleClick, onClickUntrack };
 
   // Filter thumbnails into list items and thumbnail items
   const listItems = thumbnails?.filter(
@@ -26,38 +87,29 @@ const ThumbnailList = ({
     ({ componentType }) => componentType !== 'thumbnailNoImage' && viewPreset === 'thumbnails'
   );
 
+  // messageCount: messages are added to the same object, the count makes that change visible.
+  const renderItem = (item, itemViewPreset) => (
+    <ThumbnailItem
+      key={item.displaySetInstanceUID}
+      thumbnail={item}
+      messageCount={item.messages?.size?.() ?? 0}
+      isActive={activeDisplaySetInstanceUIDs.includes(item.displaySetInstanceUID)}
+      viewPreset={itemViewPreset}
+      handlers={handlers}
+      ThumbnailMenuItems={ThumbnailMenuItems}
+      onPrefetchDisplaySet={onPrefetchDisplaySet}
+    />
+  );
+
   return (
     <div className="flex flex-col">
-      <div
-        ref={ref}
-        className="flex flex-col gap-[2px] pt-[4px] pr-[2.5px] pl-[5px] pb-[4px] min-w-0"
-      >
+      <div className="flex min-w-0 flex-col gap-[2px] pt-[4px] pr-[2.5px] pl-[5px] pb-[4px]">
         {thumbnailItems.length > 0 && (
           <div
             id="ohif-thumbnail-list"
             className="bg-bkg-low grid w-full min-w-0 grid-cols-[repeat(auto-fill,minmax(135px,1fr))] place-items-start gap-[4px]"
           >
-            {thumbnailItems.map(item => {
-              const { displaySetInstanceUID, componentType, numInstances, ...rest } = item;
-
-              const isActive = activeDisplaySetInstanceUIDs.includes(displaySetInstanceUID);
-              return (
-                <Thumbnail
-                  key={displaySetInstanceUID}
-                  {...rest}
-                  displaySetInstanceUID={displaySetInstanceUID}
-                  numInstances={numInstances || 1}
-                  isActive={isActive}
-                  thumbnailType={componentType}
-                  viewPreset="thumbnails"
-                  onClick={onThumbnailClick.bind(null, displaySetInstanceUID)}
-                  onDoubleClick={onThumbnailDoubleClick.bind(null, displaySetInstanceUID)}
-                  onClickUntrack={onClickUntrack.bind(null, displaySetInstanceUID)}
-                  ThumbnailMenuItems={ThumbnailMenuItems}
-                  onPrefetchDisplaySet={onPrefetchDisplaySet}
-                />
-              );
-            })}
+            {thumbnailItems.map(item => renderItem(item, 'thumbnails'))}
           </div>
         )}
         {/* List Items */}
@@ -66,26 +118,7 @@ const ThumbnailList = ({
             id="ohif-thumbnail-list"
             className="bg-bkg-low grid w-full min-w-0 grid-cols-1 gap-[2px]"
           >
-            {listItems.map(item => {
-              const { displaySetInstanceUID, componentType, numInstances, ...rest } = item;
-              const isActive = activeDisplaySetInstanceUIDs.includes(displaySetInstanceUID);
-              return (
-                <Thumbnail
-                  key={displaySetInstanceUID}
-                  {...rest}
-                  displaySetInstanceUID={displaySetInstanceUID}
-                  numInstances={numInstances || 1}
-                  isActive={isActive}
-                  thumbnailType={componentType}
-                  viewPreset="list"
-                  onClick={onThumbnailClick.bind(null, displaySetInstanceUID)}
-                  onDoubleClick={onThumbnailDoubleClick.bind(null, displaySetInstanceUID)}
-                  onClickUntrack={onClickUntrack.bind(null, displaySetInstanceUID)}
-                  ThumbnailMenuItems={ThumbnailMenuItems}
-                  onPrefetchDisplaySet={onPrefetchDisplaySet}
-                />
-              );
-            })}
+            {listItems.map(item => renderItem(item, 'list'))}
           </div>
         )}
       </div>

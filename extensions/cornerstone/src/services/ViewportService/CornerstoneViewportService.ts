@@ -42,6 +42,7 @@ import { ensureStackFrameLoaded, pickSafeStackBindIndex } from '../../utils/cine
 import { beginFirstImageWait, endFirstImageWait } from '../../utils/viewportFirstImageStore';
 import { isUsMultiframeDisplaySet } from '../../utils/cineSyncUtils';
 import { isUsClipViewport } from '../../utils/usClipBufferStore';
+import { getBundledImage } from '../../utils/cloudFiles/bundledImages';
 import { recoverBlankStackViewport } from '../../utils/safeViewportFrameUtils';
 import { isOutOfMemoryError, relieveMemoryPressure } from '../../utils/memoryPressure';
 import { getTextureUnitUsage } from '../../utils/renderLoopGuard';
@@ -1401,7 +1402,10 @@ class CornerstoneViewportService extends PubSubService implements IViewportServi
       0,
       Math.min(imageIds.length - 1, Math.round(Number(preferredIndex) || 0))
     );
-    const targetFrameLoaded = isUsCine
+    // Cloud images that come in bundles stay compressed until they are shown. Without this the
+    // series opens on the image the study browser decoded for its thumbnail, in the middle.
+    const isDecodedFirst = isUsCine || Boolean(getBundledImage(imageIds[preferredClamped]));
+    const targetFrameLoaded = isDecodedFirst
       ? ensureStackFrameLoaded(imageIds[preferredClamped])
       : Promise.resolve(true);
 
@@ -1443,7 +1447,7 @@ class CornerstoneViewportService extends PubSubService implements IViewportServi
       }
 
       bindIndex = pickSafeStackBindIndex(imageIds, preferredIndex, {
-        allowAnyReadyFallback: !isUsCine,
+        allowAnyReadyFallback: !isDecodedFirst,
       });
 
       return bindStack(bindIndex).then(runAfterStackBound, error => {

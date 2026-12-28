@@ -110,6 +110,8 @@ type ImageRequest = {
   aborted: boolean;
   /** Handed to the network by the request pool (a queued one may be dropped unsent). */
   started?: boolean;
+  /** Stands for every frame of this file, which is downloaded whole (see IFileDownloader). */
+  fileKey?: string;
 };
 
 export type StudyPrefetcherStats = {
@@ -120,6 +122,8 @@ export type StudyPrefetcherStats = {
   orphanedInflight: number;
   inflight: number;
   pending: number;
+  /** Files the file downloader still has to download. */
+  pendingFiles: number;
   paused: string[];
   /** True while cine is playing: prefetch concurrency capped at 1. */
   smoothPlaybackMode?: boolean;
@@ -170,6 +174,23 @@ interface ICache {
   getMaxCacheSizeInBytes?(): number;
 }
 
+/**
+ * Downloads cloud studies the way they are stored: clips as whole files, single images many at a
+ * time (each one is a file with one frame here). They stay compressed in memory and are decoded
+ * when they are shown.
+ */
+interface IFileDownloader {
+  /** The file this frame comes out of; null for an image that is loaded on its own. */
+  getFileKey(imageId: string): string | null;
+  /** The frame is in a downloaded file (or the part of it that arrived) in memory. */
+  isFrameDownloaded(imageId: string): boolean;
+  /**
+   * The files to download, the most important one first, each given by one of its frames.
+   * Replaces the previous list. Files on screen always go before it.
+   */
+  setBackgroundFiles(imageIds: string[]): void;
+}
+
 interface IImageLoadPoolManager {
   addRequest(
     requestFn: () => Promise<any>,
@@ -209,6 +230,12 @@ class StudyPrefetcherService extends PubSubService {
   private _subscriptions: PubSubServiceSubscription[];
   private _activeDisplaySetsInstanceUIDs: string[] = [];
   private _pendingRequests: ImageRequest[] = [];
+  /** Clips the file downloader fetches, in this order, until their display set is complete. */
+  private _pendingFiles: ImageRequest[] = [];
+  /** The files the file downloader was last asked for. */
+  private _sentFileKeys: string[] = [];
+  /** File -> image ids of its frames. */
+  private _fileImageIds = new Map<string, Set<string>>();
   private _inflightRequests = new Map<string, ImageRequest>();
   private _isRunning = false;
   /** Why new requests are held (e.g. visible clips downloading, a page still binding). */
@@ -299,6 +326,7 @@ class StudyPrefetcherService extends PubSubService {
   public imageLoadPoolManager: IImageLoadPoolManager;
   public imageLoader: IImageLoader;
   public imageLoadEventsManager: IImageLoadEventsManager;
+  public fileDownloader: IFileDownloader | null = null;
 
   public static REGISTRATION = {
     name: 'studyPrefetcherService',
@@ -360,6 +388,8 @@ class StudyPrefetcherService extends PubSubService {
   public onModeExit(): void {
     this._removeEventListeners();
     this._stopPrefetching();
+    this._syncFileDownloads();
+    this._fileImageIds.clear();
     this._pauseReasons.clear();
     this._smoothPlaybackMode = false;
     this._userRequestedDisplaySetUIDs = [];
@@ -428,6 +458,11 @@ class StudyPrefetcherService extends PubSubService {
       this._prefetchResidentTotal = Math.max(0, this._prefetchResidentTotal - bytes);
     }
 
+    // Its file is still in memory: showing the frame again needs no download.
+    if (this.fileDownloader?.isFrameDownloaded(imageId)) {
+      return;
+    }
+
     const displaySetInstanceUID = this._completedImageIds.get(imageId);
     if (!displaySetInstanceUID) {
       return;
@@ -442,13 +477,7 @@ class StudyPrefetcherService extends PubSubService {
     // On-screen US clips already finished downloading once: keep "completed"
     // for the panel. Still re-open prefetch bookkeeping for the lost frame.
     if (!clipStillReportsComplete) {
-      this._completedDisplaySets.delete(displaySetInstanceUID);
-      this._completedImageIds.forEach((uid, id) => {
-        if (uid === displaySetInstanceUID) {
-          this._completedImageIds.delete(id);
-        }
-      });
-      this._stats.completedInvalidatedByEviction += 1;
+      this._withdrawCompletion(displaySetInstanceUID);
     } else {
       this._completedImageIds.delete(imageId);
     }
@@ -461,12 +490,113 @@ class StudyPrefetcherService extends PubSubService {
     this._triggerDisplaySetEvents(displaySetInstanceUID);
   }
 
+  private _withdrawCompletion(displaySetInstanceUID: string): void {
+    this._completedDisplaySets.delete(displaySetInstanceUID);
+    this._completedImageIds.forEach((uid, id) => {
+      if (uid === displaySetInstanceUID) {
+        this._completedImageIds.delete(id);
+      }
+    });
+    this._stats.completedInvalidatedByEviction += 1;
+  }
+
+  /** More frames of these files have arrived, or all of them. */
+  public notifyFileFrames(...fileKeys: string[]): void {
+    this._settleImages(
+      fileKeys
+        .flatMap(fileKey => this._getFileImageIds(fileKey))
+        .filter(imageId => this.fileDownloader.isFrameDownloaded(imageId))
+    );
+    this._sendNextRequests();
+  }
+
+  /** Files that cannot be downloaded. Their frames are requested one by one where that works. */
+  public notifyFileFailed(...fileKeys: string[]): void {
+    const failedKeys = new Set(fileKeys);
+    const failed = new Map<string, ImageRequest>();
+    this._pendingFiles.forEach(request => {
+      if (failedKeys.has(request.fileKey) && !failed.has(request.fileKey)) {
+        failed.set(request.fileKey, request);
+      }
+    });
+    if (!failed.size) {
+      return;
+    }
+    this._pendingFiles = this._pendingFiles.filter(request => !failedKeys.has(request.fileKey));
+
+    const unavailable: string[] = [];
+    failed.forEach(({ displaySetInstanceUID, imageId: anyImageId }, fileKey) => {
+      const missing = this._getFileImageIds(fileKey).filter(
+        imageId => !this._isImageAvailable(imageId)
+      );
+      if (this.fileDownloader.getFileKey(anyImageId)) {
+        unavailable.push(...missing);
+      } else {
+        this._pendingRequests.push(
+          ...missing.map(imageId => ({ displaySetInstanceUID, imageId, aborted: false }))
+        );
+      }
+    });
+    this._settleImages(unavailable, true);
+    this._sendNextRequests();
+  }
+
+  /** The memory for files is full: those still queued are not downloaded now. */
+  public notifyFileMemoryFull(): void {
+    if (this._pendingFiles.length) {
+      this._pendingFiles = [];
+      this._settleRequestsWithoutQueue('downloaded files');
+    }
+    // Downloads that are running have their memory and go on: no new (empty) list for them.
+    this._sentFileKeys = [];
+  }
+
+  /**
+   * Downloaded files left the memory. They are in the next list again (page change), after the
+   * files that were not downloaded yet. What the study panel shows does not go back.
+   */
+  public notifyFileRemoved(...fileKeys: string[]): void {
+    fileKeys
+      .flatMap(fileKey => this._getFileImageIds(fileKey))
+      .forEach(imageId => {
+        const displaySetInstanceUID = this._completedImageIds.get(imageId);
+        if (displaySetInstanceUID && !this._isImageAvailable(imageId)) {
+          this._withdrawCompletion(displaySetInstanceUID);
+        }
+      });
+  }
+
+  private _getFileImageIds(fileKey: string): string[] {
+    return Array.from(this._fileImageIds.get(fileKey) ?? []);
+  }
+
+  /** Showing the frame needs no download: it is decoded, or its file is in memory. */
+  private _isImageAvailable(imageId: string): boolean {
+    return (
+      this.cache.isImageCached(imageId) || Boolean(this.fileDownloader?.isFrameDownloaded(imageId))
+    );
+  }
+
+  /** Not held by a pause: the file downloader itself lets the images on screen go first. */
+  private _syncFileDownloads(): void {
+    const fileKeys = this._pendingFiles.map(request => request.fileKey);
+    if (
+      fileKeys.length === this._sentFileKeys.length &&
+      fileKeys.every((fileKey, index) => fileKey === this._sentFileKeys[index])
+    ) {
+      return;
+    }
+    this._sentFileKeys = fileKeys;
+    this.fileDownloader?.setBackgroundFiles(this._pendingFiles.map(request => request.imageId));
+  }
+
   public getStats(): StudyPrefetcherStats {
     return {
       ...this._stats,
       orphanedInflight: this._orphanedInflight,
       inflight: this._inflightRequests.size,
       pending: this._pendingRequests.length,
+      pendingFiles: this._pendingFiles.length,
       paused: Array.from(this._pauseReasons),
       smoothPlaybackMode: this._smoothPlaybackMode,
       prefetchResidentBytes: this._prefetchResidentTotal,
@@ -1010,8 +1140,26 @@ class StudyPrefetcherService extends PubSubService {
     this._userRequestedDisplaySetUIDs = this._userRequestedDisplaySetUIDs.filter(
       uid => uid !== displaySetInstanceUID
     );
-    this._pendingRequests = this._pendingRequests.filter(
-      request => request.displaySetInstanceUID !== displaySetInstanceUID
+    this._dropQueuedRequests(new Set([displaySetInstanceUID]));
+  }
+
+  private _dropQueuedRequests(displaySetInstanceUIDs: Set<string>): void {
+    const isKept = (request: ImageRequest) =>
+      !displaySetInstanceUIDs.has(request.displaySetInstanceUID);
+    this._pendingRequests = this._pendingRequests.filter(isKept);
+    this._pendingFiles = this._pendingFiles.filter(isKept);
+  }
+
+  private _queueRequests(requests: ImageRequest[], first: boolean): void {
+    const add = (queue: ImageRequest[], added: ImageRequest[]) =>
+      first ? [...added, ...queue] : [...queue, ...added];
+    this._pendingRequests = add(
+      this._pendingRequests,
+      requests.filter(request => !request.fileKey)
+    );
+    this._pendingFiles = add(
+      this._pendingFiles,
+      requests.filter(request => request.fileKey)
     );
   }
 
@@ -1141,9 +1289,8 @@ class StudyPrefetcherService extends PubSubService {
       return;
     }
 
-    const uids = new Set(displaySets.map(displaySet => displaySet.displaySetInstanceUID));
-    this._pendingRequests = this._pendingRequests.filter(
-      request => !uids.has(request.displaySetInstanceUID)
+    this._dropQueuedRequests(
+      new Set(displaySets.map(displaySet => displaySet.displaySetInstanceUID))
     );
 
     // First frames of every display set before the rest of any of them, so each
@@ -1173,7 +1320,7 @@ class StudyPrefetcherService extends PubSubService {
       }
     });
 
-    this._pendingRequests.unshift(...onScreen, ...heads, ...tails);
+    this._queueRequests([...onScreen, ...heads, ...tails], true);
   }
 
   /** Frames per display set loaded first; Infinity when uncapped. */
@@ -1204,15 +1351,31 @@ class StudyPrefetcherService extends PubSubService {
    * their progress and the download button).
    */
   private _haltForMemory(): void {
-    this._stats.haltedForMemory += 1;
     this._pendingRequests = [];
+    this._settleRequestsWithoutQueue(
+      `prefetched frames, ${Math.round(this._prefetchResidentTotal / (1024 * 1024))} MB`
+    );
+  }
 
-    const uids = new Set([
-      ...this._userRequestedDisplaySetUIDs,
-      ...this._studyPanelProgressDisplaySetUIDs,
-    ]);
-    this._userRequestedDisplaySetUIDs = [];
-    this._requestedStudyUIDs.clear();
+  private _settleRequestsWithoutQueue(fullMemory: string): void {
+    this._stats.haltedForMemory += 1;
+
+    const queued = new Set(
+      [...this._pendingRequests, ...this._pendingFiles].map(
+        request => request.displaySetInstanceUID
+      )
+    );
+    const uids = new Set(
+      [...this._userRequestedDisplaySetUIDs, ...this._studyPanelProgressDisplaySetUIDs].filter(
+        uid => !queued.has(uid)
+      )
+    );
+    this._userRequestedDisplaySetUIDs = this._userRequestedDisplaySetUIDs.filter(uid =>
+      queued.has(uid)
+    );
+    if (!queued.size) {
+      this._requestedStudyUIDs.clear();
+    }
 
     uids.forEach(uid => {
       if (this._completedDisplaySets.has(uid)) {
@@ -1227,11 +1390,7 @@ class StudyPrefetcherService extends PubSubService {
     });
 
     if (uids.size) {
-      console.info(
-        '[StudyPrefetcher] Prefetch stopped: prefetched frames reached the memory budget',
-        Math.round(this._prefetchResidentTotal / (1024 * 1024)),
-        'MB'
-      );
+      console.info(`[StudyPrefetcher] Prefetch stopped: memory budget reached (${fullMemory})`);
     }
   }
 
@@ -1254,13 +1413,13 @@ class StudyPrefetcherService extends PubSubService {
 
       // Viewport / stack loads images outside the prefetch queue. If series metadata
       // grew after loading state was created, new imageIds were never registered in
-      // `_imageIdsToDisplaySetsMap`, so `_moveImageIdToLoadedSet` would no-op. Merge
+      // `_imageIdsToDisplaySetsMap`, so `_settleImages` would no-op. Merge
       // current image id lists for active + user-preload series when an unknown
       // image loads (a full merge on every load is quadratic over a study prefetch).
       if (!this._imageIdsToDisplaySetsMap.has(imageId)) {
         this._mergeCurrentImageIdsIntoLoadingStatesForActiveAndPreload();
       }
-      this._moveImageIdToLoadedSet(imageId);
+      this._settleImages([imageId]);
       fnOnImageLoadCompleted(imageId);
     };
 
@@ -1270,7 +1429,7 @@ class StudyPrefetcherService extends PubSubService {
       if (!this._imageIdsToDisplaySetsMap.has(imageId)) {
         this._mergeCurrentImageIdsIntoLoadingStatesForActiveAndPreload();
       }
-      this._moveImageIdToFailedSet(imageId);
+      this._settleImages([imageId], true);
       fnOnImageLoadCompleted(imageId);
     };
 
@@ -1392,7 +1551,7 @@ class StudyPrefetcherService extends PubSubService {
         continue;
       }
       addedNewImageIds = true;
-      if (this.cache.isImageCached(imageId)) {
+      if (this._isImageAvailable(imageId)) {
         state.loadedImageIds.add(imageId);
       } else {
         state.pendingImageIds.add(imageId);
@@ -1636,6 +1795,12 @@ class StudyPrefetcherService extends PubSubService {
       }
 
       displaySetsInstanceUIDsMap.add(displaySetInstanceUID);
+
+      const fileKey = this.fileDownloader?.getFileKey(imageId);
+      if (fileKey) {
+        const fileImageIds = this._fileImageIds.get(fileKey) ?? new Set();
+        this._fileImageIds.set(fileKey, fileImageIds.add(imageId));
+      }
     }
   }
 
@@ -1718,7 +1883,7 @@ class StudyPrefetcherService extends PubSubService {
           if (alreadyKnown) {
             continue;
           }
-          if (this.cache.isImageCached(imageId)) {
+          if (this._isImageAvailable(imageId)) {
             displaySetLoadingState.loadedImageIds.add(imageId);
           } else {
             displaySetLoadingState.pendingImageIds.add(imageId);
@@ -1738,7 +1903,7 @@ class StudyPrefetcherService extends PubSubService {
     // Needs to check which image is already loaded to update the progress properly
     // because some images may already be loaded (thumbnails and viewports).
     for (const imageId of imageIds) {
-      if (this.cache.isImageCached(imageId)) {
+      if (this._isImageAvailable(imageId)) {
         loadedImageIds.add(imageId);
       } else {
         pendingImageIds.add(imageId);
@@ -1775,66 +1940,54 @@ class StudyPrefetcherService extends PubSubService {
     );
   }
 
-  /** The first `maxImagesPerDisplaySetToPrefetch` frames are decoded in cache. */
+  /** The first `maxImagesPerDisplaySetToPrefetch` frames can be shown without a download. */
   private _isDisplaySetHeadResident(displaySet: DisplaySet): boolean {
     const headSize = this._getHeadSize();
     if (!Number.isFinite(headSize)) {
       return false;
     }
     const head = this._getImageIdsForDisplaySet(displaySet).slice(0, headSize);
-    return head.length > 0 && head.every(imageId => this.cache.isImageCached(imageId));
+    return head.length > 0 && head.every(imageId => this._isImageAvailable(imageId));
   }
 
-  private _moveImageIdToLoadedSet(imageId: string): boolean {
-    const displaySetsInstanceUIDs = this._imageIdsToDisplaySetsMap.get(imageId);
+  /** Count images as loaded (or failed) in every display set that has them. */
+  private _settleImages(imageIds: string[], failed = false): void {
+    const changed = new Set<DisplaySetLoadingState>();
 
-    if (!displaySetsInstanceUIDs) {
-      return;
-    }
+    imageIds.forEach(imageId => {
+      this._imageIdsToDisplaySetsMap.get(imageId)?.forEach(displaySetInstanceUID => {
+        const state = this._displaySetLoadingStates.get(displaySetInstanceUID);
+        if (!state) {
+          return;
+        }
+        state.pendingImageIds.delete(imageId);
+        if (
+          state.loadedImageIds.has(imageId) &&
+          (failed || this._isDecodedFromFile(imageId, state))
+        ) {
+          return;
+        }
+        state.failedImageIds.delete(imageId);
+        (failed ? state.failedImageIds : state.loadedImageIds).add(imageId);
+        changed.add(state);
+      });
+    });
 
-    for (const displaySetInstanceUID of Array.from(displaySetsInstanceUIDs.values())) {
-      const displaySetLoadingState = this._displaySetLoadingStates.get(displaySetInstanceUID);
-      if (!displaySetLoadingState) {
-        continue;
-      }
-      const { pendingImageIds, loadedImageIds, failedImageIds } = displaySetLoadingState;
-
-      pendingImageIds.delete(imageId);
-      failedImageIds.delete(imageId);
-      loadedImageIds.add(imageId);
-
-      this._updateDisplaySetLoadingProgress(displaySetLoadingState);
-      this._triggerDisplaySetEvents(displaySetInstanceUID);
-    }
-
-    return true;
+    changed.forEach(state => {
+      this._updateDisplaySetLoadingProgress(state);
+      this._triggerDisplaySetEvents(state.displaySetInstanceUID);
+    });
   }
 
-  private _moveImageIdToFailedSet(imageId: string): boolean {
-    const displaySetsInstanceUIDs = this._imageIdsToDisplaySetsMap.get(imageId);
-
-    if (!displaySetsInstanceUIDs) {
-      return;
-    }
-
-    for (const displaySetInstanceUID of Array.from(displaySetsInstanceUIDs.values())) {
-      const displaySetLoadingState = this._displaySetLoadingStates.get(displaySetInstanceUID);
-      if (!displaySetLoadingState) {
-        continue;
-      }
-      const { pendingImageIds, loadedImageIds, failedImageIds } = displaySetLoadingState;
-
-      pendingImageIds.delete(imageId);
-      if (loadedImageIds.has(imageId)) {
-        continue;
-      }
-      failedImageIds.add(imageId);
-
-      this._updateDisplaySetLoadingProgress(displaySetLoadingState);
-      this._triggerDisplaySetEvents(displaySetInstanceUID);
-    }
-
-    return true;
+  /**
+   * A frame out of a file counts as soon as it has arrived. Decoding it later (scrolling, cine)
+   * changes nothing the study panel shows, unless the display set can be completed again.
+   */
+  private _isDecodedFromFile(imageId: string, state: DisplaySetLoadingState): boolean {
+    return (
+      Boolean(this.fileDownloader?.getFileKey(imageId)) &&
+      (state.loadingProgress < 1 || this._completedDisplaySets.has(state.displaySetInstanceUID))
+    );
   }
 
   /**
@@ -1967,7 +2120,7 @@ class StudyPrefetcherService extends PubSubService {
     }
 
     this._inflightRequests.delete(imageId);
-    this._moveImageIdToLoadedSet(imageId);
+    this._settleImages([imageId]);
 
     // `sendNextRequests` must be called after removing the request from the inflight
     // queue otherwise it shall not be able to send the request (maxNumPrefetchRequests)
@@ -1987,7 +2140,7 @@ class StudyPrefetcherService extends PubSubService {
     const { imageId } = imageRequest;
 
     this._inflightRequests.delete(imageId);
-    this._moveImageIdToFailedSet(imageId);
+    this._settleImages([imageId], true);
 
     // `sendNextRequests` must be called after removing the request from the inflight
     // queue otherwise it shall not be able to send the request (maxNumPrefetchRequests)
@@ -2002,7 +2155,12 @@ class StudyPrefetcherService extends PubSubService {
   private async _sendNextRequests() {
     // If the service has stopped with async requests in progress this method may
     // get called again when each of those requests are fulfilled.
-    if (!this._isRunning || this._pauseReasons.size) {
+    if (!this._isRunning) {
+      return;
+    }
+    this._syncFileDownloads();
+
+    if (this._pauseReasons.size) {
       return;
     }
 
@@ -2047,7 +2205,7 @@ class StudyPrefetcherService extends PubSubService {
       // Decoded meanwhile (viewport, thumbnail) or already loading elsewhere:
       // the IMAGE_LOADED event updates its progress, no second request needed.
       if (this.cache.isImageCached(imageId)) {
-        this._moveImageIdToLoadedSet(imageId);
+        this._settleImages([imageId]);
         continue;
       }
       if (inflightRequests.has(imageId) || this.cache.isImageLoading?.(imageId)) {
@@ -2089,30 +2247,38 @@ class StudyPrefetcherService extends PubSubService {
    * Requests for the instances not decoded in cache (the first `limit` frames
    * only, when given); cached ones are marked loaded. Frames already loading
    * elsewhere stay pending and are completed by their IMAGE_LOADED event.
+   * Clips that are downloaded whole get one request per file.
    */
   private _buildDisplaySetImageRequests(displaySet: DisplaySet, limit = Infinity): ImageRequest[] {
     const { displaySetInstanceUID } = displaySet;
     const requests: ImageRequest[] = [];
+    const loaded: string[] = [];
+    const fileKeys = new Set<string>();
 
     this._getImageIdsForDisplaySet(displaySet)
       .slice(0, limit)
       .forEach(imageId => {
-        if (this.cache.isImageCached(imageId)) {
-          this._moveImageIdToLoadedSet(imageId);
+        const fileKey = this.fileDownloader?.getFileKey(imageId) ?? undefined;
+
+        if (fileKey ? this._isImageAvailable(imageId) : this.cache.isImageCached(imageId)) {
+          loaded.push(imageId);
           return;
         }
 
-        if (this._inflightRequests.has(imageId) || this.cache.isImageLoading?.(imageId)) {
+        const isRequested = fileKey
+          ? fileKeys.has(fileKey)
+          : this._inflightRequests.has(imageId) || this.cache.isImageLoading?.(imageId);
+        if (isRequested) {
           return;
         }
 
-        requests.push({
-          displaySetInstanceUID,
-          imageId,
-          aborted: false,
-        });
+        if (fileKey) {
+          fileKeys.add(fileKey);
+        }
+        requests.push({ displaySetInstanceUID, imageId, aborted: false, fileKey });
       });
 
+    this._settleImages(loaded);
     return requests;
   }
 
@@ -2125,18 +2291,10 @@ class StudyPrefetcherService extends PubSubService {
 
     // Remove existing requests for this display set so we can prioritize them at the front without duplicating
     if (unshift) {
-      this._pendingRequests = this._pendingRequests.filter(
-        req => req.displaySetInstanceUID !== displaySetInstanceUID
-      );
+      this._dropQueuedRequests(new Set([displaySetInstanceUID]));
     }
 
-    const newRequests = this._buildDisplaySetImageRequests(displaySet, limit);
-
-    if (unshift) {
-      this._pendingRequests.unshift(...newRequests);
-    } else {
-      this._pendingRequests.push(...newRequests);
-    }
+    this._queueRequests(this._buildDisplaySetImageRequests(displaySet, limit), unshift);
   }
 
   /**
@@ -2183,6 +2341,7 @@ class StudyPrefetcherService extends PubSubService {
     });
 
     this._pendingRequests = [];
+    this._pendingFiles = [];
     this._displaySetLoadingStates.clear();
     this._studyPanelProgressDisplaySetUIDs.clear();
     this._imageIdsToDisplaySetsMap.clear();

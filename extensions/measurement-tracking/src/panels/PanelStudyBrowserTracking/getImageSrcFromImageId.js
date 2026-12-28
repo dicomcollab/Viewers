@@ -1,17 +1,17 @@
 /**
- * @param {*} cornerstone
+ * @param {*} utilities exports of the cornerstone extension's utilityModule.common
  * @param {*} imageId
  */
-function getImageSrcFromImageId(cornerstone, imageId) {
-  return new Promise((resolve, reject) => {
-    const canvas = document.createElement('canvas');
-    cornerstone.utilities
-      .loadImageToCanvas({ canvas, imageId, thumbnail: true })
-      .then(imageId => {
-        resolve(canvas.toDataURL());
-      })
-      .catch(reject);
-  });
+async function getImageSrcFromImageId(utilities, imageId) {
+  const previewSrc = await utilities.getClipPreviewSrc?.(imageId);
+  if (previewSrc) {
+    return previewSrc;
+  }
+
+  const { cornerstone } = utilities.getCornerstoneLibraries();
+  const canvas = document.createElement('canvas');
+  await cornerstone.utilities.loadImageToCanvas({ canvas, imageId, thumbnail: true });
+  return canvas.toDataURL();
 }
 
 export default getImageSrcFromImageId;

@@ -52,12 +52,10 @@ function _createGetImageSrcFromImageIdFn(extensionManager) {
     '@ohif/extension-cornerstone.utilityModule.common'
   );
 
-  try {
-    const { cornerstone } = utilities.exports.getCornerstoneLibraries();
-    return getImageSrcFromImageId.bind(null, cornerstone);
-  } catch (ex) {
+  if (!utilities?.exports?.getCornerstoneLibraries) {
     throw new Error('Required command not found');
   }
+  return getImageSrcFromImageId.bind(null, utilities.exports);
 }
 
 export default WrappedPanelStudyBrowser;

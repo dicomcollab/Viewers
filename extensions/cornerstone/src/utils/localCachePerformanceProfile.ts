@@ -12,6 +12,7 @@ import {
   configureUsClipBuffer,
   getUsClipBufferConfig,
   getVisibleClipSummary,
+  setMaxDecodingFrames,
 } from './usClipBufferStore';
 import { getMemoryBudgetInfo, setMemoryBudgetFloor } from './memoryPressure';
 import { getDataSetCacheBudgetMB, setDataSetCacheBudgetMB } from './dataSetCacheBudget';
@@ -276,6 +277,7 @@ function installDecodeHook(): void {
   ) => {
     if (!isLocalJpegDecodePoolAvailable()) {
       restoreClipLimits();
+      setMaxDecodingFrames();
       return null;
     }
     const requestType = options?.requestType;
@@ -303,9 +305,9 @@ function startCloudColorDecode(): void {
   if (!cloudColorDecodeEnabled || !isLocalJpegDecodePoolAvailable()) {
     return;
   }
-  configureLocalJpegDecodePool({
-    workers: Math.min(MAX_CLOUD_DECODE_WORKERS, getDefaultDecodeWorkers()),
-  });
+  const workers = Math.min(MAX_CLOUD_DECODE_WORKERS, getDefaultDecodeWorkers());
+  configureLocalJpegDecodePool({ workers });
+  setMaxDecodingFrames(workers * 2);
   installDecodeHook();
 }
 

@@ -6,6 +6,7 @@ import {
   getCineWaitingForFrame,
   subscribeCineWaitingForFrame,
 } from '../../utils/cineFrameWaitStore';
+import { canShowClipFrame, isViewportClipArriving } from '../../utils/usClipBufferStore';
 import {
   endFirstImageWait,
   isAwaitingFirstImage,
@@ -49,6 +50,14 @@ function ViewportImageSliceLoadingIndicator({ viewportData, element, viewportId 
     }, 50);
   };
 
+  // A jump (slider, scrollbar, next frame) does not count as scrolling. A cloud clip keeps its last
+  // picture until the frame has arrived, so the tile has to say that the picture is not the new one.
+  const onFrameChangeStart = evt => {
+    if (isViewportClipArriving(viewportId) && !canShowClipFrame(evt.detail.imageId)) {
+      setLoadingState(evt);
+    }
+  };
+
   const setFinishLoadingState = evt => {
     clearTimeout(loadIndicatorRef.current);
 
@@ -74,11 +83,14 @@ function ViewportImageSliceLoadingIndicator({ viewportData, element, viewportId 
 
   useEffect(() => {
     element.addEventListener(Enums.Events.STACK_VIEWPORT_SCROLL, setLoadingState);
+    element.addEventListener(Enums.Events.PRE_STACK_NEW_IMAGE, onFrameChangeStart);
     element.addEventListener(Enums.Events.IMAGE_LOAD_ERROR, setErrorState);
     element.addEventListener(Enums.Events.STACK_NEW_IMAGE, setFinishLoadingState);
 
     return () => {
       element.removeEventListener(Enums.Events.STACK_VIEWPORT_SCROLL, setLoadingState);
+
+      element.removeEventListener(Enums.Events.PRE_STACK_NEW_IMAGE, onFrameChangeStart);
 
       element.removeEventListener(Enums.Events.STACK_NEW_IMAGE, setFinishLoadingState);
 

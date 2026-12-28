@@ -1,8 +1,9 @@
 /**
- * Ultrasound cine buffering, only with appConfig.cineBuffer.waitForFrames.
+ * Ultrasound cine buffering, with appConfig.cineBuffer.waitForFrames.
  *
  * Off (default): the playhead keeps its cadence; a frame not downloaded yet is
- * shown empty and appears on a later pass of the loop.
+ * shown empty and appears on a later pass of the loop. Only a cloud clip whose
+ * file is still arriving buffers, over the frames that are here (getCineFrameCheck).
  *
  * On: cine moves only over frames decoded and resident in the image cache.
  * Playback starts once `startFrames` consecutive frames from the current one

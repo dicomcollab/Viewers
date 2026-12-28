@@ -79,34 +79,37 @@ export default function MoreDropdownMenu(bindProps) {
 
   const items = customizationService.getCustomization(menuItemsKey);
 
-  if (!items?.length) {
-    return null;
-  }
+  // The same component in every render of the panel. With a new one React removes and creates the
+  // menu of every thumbnail again, many times per second while a study loads, and an open menu closes.
+  return React.useMemo(() => {
+    if (!items?.length) {
+      return null;
+    }
 
-  function BoundMoreDropdownMenu(props) {
-    return (
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="hidden group-hover:inline-flex data-[state=open]:inline-flex"
-            onClick={e => {
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-          >
-            <Icons.More />
-          </Button>
-        </DropdownMenuTrigger>
-        {getMenuItems({
-          ...props,
-          commandsManager: commandsManager,
-          servicesManager: servicesManager,
-          items,
-        })}
-      </DropdownMenu>
-    );
-  }
-  return BoundMoreDropdownMenu;
+    return function BoundMoreDropdownMenu(props) {
+      return (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="hidden group-hover:inline-flex data-[state=open]:inline-flex"
+              onClick={e => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+            >
+              <Icons.More />
+            </Button>
+          </DropdownMenuTrigger>
+          {getMenuItems({
+            ...props,
+            commandsManager: commandsManager,
+            servicesManager: servicesManager,
+            items,
+          })}
+        </DropdownMenu>
+      );
+    };
+  }, [items, getMenuItems, commandsManager, servicesManager]);
 }
