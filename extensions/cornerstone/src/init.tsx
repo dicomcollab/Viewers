@@ -98,6 +98,7 @@ import {
 import { restoreStackViewportImage } from './utils/safeViewportFrameUtils';
 import { installRenderLoopGuard } from './utils/renderLoopGuard';
 import initStudyPrefetcherService from './initStudyPrefetcherService';
+import { initVolumeLoadPriority } from './utils/volumeLoadPriority';
 import interleaveCenterLoader from './utils/interleaveCenterLoader';
 import nthLoader from './utils/nthLoader';
 import interleaveTopToBottom from './utils/interleaveTopToBottom';
@@ -314,6 +315,7 @@ export default async function init({
   installTileDiagnostics(servicesManager);
   initUsFrameDistribution(servicesManager);
   initStudyPrefetcherService(servicesManager);
+  initVolumeLoadPriority(servicesManager);
   initViewportDemandCoordinator(servicesManager, {
     maxInitialPhaseMs: appConfig.viewportDemand?.maxInitialPhaseMs,
   });

@@ -51,6 +51,9 @@ import {
   scheduleUsInstanceFrameRestore,
 } from '../../utils/usInstanceFrameState';
 
+import { holdPrefetchForVolumes } from '../../utils/volumeLoadPriority';
+import { applyVolume3DQuality } from '../../utils/volume3DQuality';
+
 const EVENTS = {
   VIEWPORT_DATA_CHANGED: 'event::cornerstoneViewportService:viewportDataChanged',
   VIEWPORT_VOLUMES_CHANGED: 'event::cornerstoneViewportService:viewportVolumesChanged',
@@ -1598,6 +1601,8 @@ class CornerstoneViewportService extends PubSubService implements IViewportServi
 
     const volumesNotLoaded = volumeToLoad.filter(volume => !volume.loadStatus?.loaded);
     if (volumesNotLoaded.length) {
+      holdPrefetchForVolumes(volumesNotLoaded.map(volume => volume.volumeId));
+
       if (hangingProtocolService.getShouldPerformCustomImageLoad()) {
         // delegate the volume loading to the hanging protocol service if it has a custom image load strategy
         return hangingProtocolService.runImageLoadStrategy({
@@ -1707,6 +1712,10 @@ class CornerstoneViewportService extends PubSubService implements IViewportServi
     }
 
     await viewport.setVolumes(volumeInputArray);
+
+    if (viewport.type === csEnums.ViewportType.VOLUME_3D && volumeInputArray.length) {
+      applyVolume3DQuality(viewport, volumeInputArray[0].volumeId);
+    }
 
     if (overlayProcessingResults?.length) {
       overlayProcessingResults.forEach(({ addOverlayFn }) => {

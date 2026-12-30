@@ -891,14 +891,20 @@ function WrappedCinePlayer({
     };
   }, [viewportId]);
 
-  const usePerViewportCine = shouldUsePerViewportCine(servicesManager);
   const cineControlViewportId = getCineControlViewportId(servicesManager);
   const { viewports } = viewportGridService.getState();
   const viewportState = viewports.get(viewportId);
+  const viewportType = viewportState?.viewportOptions?.viewportType;
+  // The per-viewport bar counts the frames of a stack. An MPR view shows reformatted
+  // slices (a different count) and a 3D view has no frames at all.
+  const isVolumeViewport = ['volume', 'orthographic', 'volume3d'].includes(viewportType);
+  const usePerViewportCine = !isVolumeViewport && shouldUsePerViewportCine(servicesManager);
   const supportsCine = viewportSupportsCine(displaySetService, viewportState);
   // Frame Dist spreads static frames across tiles — page nav only, no cine chrome.
   const showCineUI =
-    !frameDistEnabled && (usePerViewportCine ? supportsCine : cineControlViewportId === viewportId);
+    !frameDistEnabled &&
+    viewportType !== 'volume3d' &&
+    (usePerViewportCine ? supportsCine : cineControlViewportId === viewportId);
 
   if (!showCineUI) {
     return null;
@@ -944,7 +950,7 @@ function WrappedCinePlayer({
       cinePlayMode={cinePlayMode}
       frameStep={frameStep}
       dynamicInfo={dynamicInfo}
-      stackCineInfo={stackCineInfo}
+      stackCineInfo={isVolumeViewport ? null : stackCineInfo}
       customizationService={customizationService}
       cornerstoneViewportService={cornerstoneViewportService}
       servicesManager={servicesManager}

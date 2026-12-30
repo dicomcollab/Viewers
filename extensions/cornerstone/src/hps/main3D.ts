@@ -11,7 +11,7 @@ export const main3D = {
   availableTo: {},
   editableBy: {},
   protocolMatchingRules: [],
-  imageLoadStrategy: 'interleaveCenter',
+  imageLoadStrategy: 'nth',
   displaySetSelectors: {
     activeDisplaySet: {
       seriesMatchingRules: [

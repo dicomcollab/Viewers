@@ -6,6 +6,8 @@ import ViewportOrientationMarkers from './ViewportOrientationMarkers';
 import ViewportImageSliceLoadingIndicator from './ViewportImageSliceLoadingIndicator';
 import CinePlayheadCover from './CinePlayheadCover';
 import ActiveToolCursorOverlay from './ActiveToolCursorOverlay';
+import VolumeLoadingOverlay from './VolumeLoadingOverlay';
+import ViewportHoverValue from './ViewportHoverValue';
 
 function CornerstoneOverlays(props: withAppTypes) {
   const { viewportId, element, scrollbarHeight, servicesManager } = props;
@@ -41,7 +43,8 @@ function CornerstoneOverlays(props: withAppTypes) {
     const viewportInfo = cornerstoneViewportService.getViewportInfo(viewportId);
 
     if (viewportInfo?.viewportOptions?.customViewportProps?.hideOverlays) {
-      return null;
+      // 3D viewports hide the text overlays but still have to show that they are loading.
+      return <VolumeLoadingOverlay viewportData={viewportData} />;
     }
   }
 
@@ -71,6 +74,13 @@ function CornerstoneOverlays(props: withAppTypes) {
         viewportData={viewportData}
         element={element}
         viewportId={viewportId}
+      />
+
+      <VolumeLoadingOverlay viewportData={viewportData} />
+
+      <ViewportHoverValue
+        element={element}
+        viewportData={viewportData}
       />
 
       <ViewportOrientationMarkers

@@ -210,6 +210,8 @@ declare global {
       };
       /** Image series whose metadata is loaded before the first image shows (0 = all). */
       initialSeriesMetadataCount?: number;
+      /** HU / PET value of the voxel under the mouse (default on; false hides it). */
+      showHoverPixelValue?: boolean;
       /** US cine: wait for decoded frames (true) or play on with empty frames (false, default). */
       cineBuffer?: {
         waitForFrames?: boolean;

@@ -55,6 +55,19 @@ import CalibrationLineTool from './tools/CalibrationLineTool';
 import ImageOverlayViewerTool from './tools/ImageOverlayViewerTool';
 import { resolveRisPreferencesApiBaseUrlLocal } from './utils/risRedirectConfig.js';
 
+/**
+ * Cornerstone calls mouseMoveCallback without a list of annotations for a tool that has
+ * none on the viewport (e.g. crosshairs left active with a single MPR view), and the
+ * crosshairs tool then throws on every mouse move.
+ */
+class SafeCrosshairsTool extends CrosshairsTool {
+  constructor(...args) {
+    super(...args);
+    const onMouseMove = this.mouseMoveCallback;
+    this.mouseMoveCallback = (evt, annotations = []) => onMouseMove(evt, annotations);
+  }
+}
+
 // Function to get token from cookie
 function getTokenFromCookie() {
   const name = 'token=';
@@ -152,7 +165,7 @@ export default async function initCornerstoneTools(configuration = {}) {
     addTool(AngleTool);
     addTool(CobbAngleTool);
     addTool(MagnifyTool);
-    addTool(CrosshairsTool);
+    addTool(SafeCrosshairsTool);
     addTool(RectangleScissorsTool);
     addTool(SphereScissorsTool);
     addTool(CircleScissorsTool);

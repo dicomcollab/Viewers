@@ -102,6 +102,28 @@ function getLayoutViewportIdsSorted(viewportGridService): string[] {
 }
 
 /**
+ * MPR, 3D, frame view and frame distribution show one series in several tiles on purpose.
+ * Handing those tiles the next series of the study would undo the layout.
+ */
+function showsOneSeriesAcrossTiles(viewports: Map<string, any>): boolean {
+  const shown = new Set<string>();
+  for (const viewport of Array.from(viewports.values())) {
+    const viewportType = viewport.viewportOptions?.viewportType;
+    if (['volume', 'volume3d', 'orthographic'].includes(viewportType)) {
+      return true;
+    }
+    const uid = viewport.displaySetInstanceUIDs?.[0];
+    if (uid) {
+      if (shown.has(uid)) {
+        return true;
+      }
+      shown.add(uid);
+    }
+  }
+  return false;
+}
+
+/**
  * Re-assign multi-viewport layouts so tile order matches the Study Panel
  * (row-major: 1 2 / 3 4). No-op for 1×1 or when already aligned.
  */
@@ -122,6 +144,9 @@ function syncViewportGridToStudyPanelOrder(servicesManager: AppTypes.ServicesMan
   }
 
   const { viewports } = viewportGridService.getState();
+  if (showsOneSeriesAcrossTiles(viewports)) {
+    return false;
+  }
 
   // Keep the current "page" when the study has more series than tiles (US paging).
   const hungIndices = layoutViewportIds

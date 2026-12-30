@@ -776,6 +776,23 @@ const toolbarButtons: Button[] = [
     },
   },
   {
+    id: 'CurvedReformat',
+    uiType: 'ohif.toolButton',
+    props: {
+      icon: 'tool-spline-roi',
+      label: 'Curved view',
+      tooltip: 'Panoramic (dental) and straightened vessel view',
+      commands: 'openCurvedReformat',
+      evaluate: [
+        'evaluate.action',
+        {
+          name: 'evaluate.displaySetIsReconstructable',
+          disabledText: 'Select a CT or MR series with several slices',
+        },
+      ],
+    },
+  },
+  {
     id: 'Capture',
     uiType: 'ohif.toolButton',
     props: {

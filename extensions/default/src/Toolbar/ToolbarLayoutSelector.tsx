@@ -1,5 +1,5 @@
 // Updated ToolbarLayoutSelector.tsx
-import React, { useCallback, useMemo } from 'react';
+import React, { useCallback } from 'react';
 import PropTypes from 'prop-types';
 import { CommandsManager } from '@ohif/core';
 
@@ -14,28 +14,8 @@ function ToolbarLayoutSelectorWithServices({
   columns = 4,
   ...props
 }) {
-  const { customizationService, uiNotificationService } = servicesManager.services;
+  const { customizationService } = servicesManager.services;
   const { t } = useTranslation('ToolbarLayoutSelector');
-  const advancedVolumeProtocolIds = useMemo(
-    () => new Set(['mpr', 'axial-primary', '3d-four-up', '3d-main', '3d-only', '3d-primary']),
-    []
-  );
-
-  const isJpegDataSourceActive = useMemo(() => {
-    if (typeof window === 'undefined') {
-      return false;
-    }
-
-    const path = window.location?.pathname ?? '';
-    const search = window.location?.search ?? '';
-    const qp = new URLSearchParams(search);
-    const dataSourceQuery = qp.get('datasources') ?? '';
-
-    return (
-      path.includes('/localviewer-image-jpeg') ||
-      dataSourceQuery.toLowerCase() === 'localviewer-image-jpeg'
-    );
-  }, []);
 
   // Get the presets from the customization service
   const commonPresets = customizationService?.getCustomization('layoutSelector.commonPresets') || [
@@ -89,89 +69,58 @@ function ToolbarLayoutSelectorWithServices({
           title: '3D four up',
           icon: 'layout-four-up',
           commandOptions: {
-            protocolId: '3d-four-up',
+            protocolId: 'fourUp',
           },
         },
         {
           title: '3D main',
           icon: 'layout-three-row',
           commandOptions: {
-            protocolId: '3d-main',
+            protocolId: 'main3D',
           },
         },
         {
           title: 'Axial Primary',
           icon: 'layout-side-by-side',
           commandOptions: {
-            protocolId: 'axial-primary',
+            protocolId: 'primaryAxial',
           },
         },
         {
           title: '3D only',
           icon: 'layout-single',
           commandOptions: {
-            protocolId: '3d-only',
+            protocolId: 'only3D',
           },
         },
         {
           title: '3D primary',
           icon: 'layout-side-by-side',
           commandOptions: {
-            protocolId: '3d-primary',
+            protocolId: 'primary3D',
           },
         },
         {
           title: 'Frame View',
           icon: 'icon-stack',
           commandOptions: {
-            protocolId: 'frame-view',
+            protocolId: '@ohif/frameView',
           },
         },
       ];
-
-  const advancedPresetsWithDataSourceGuard = useMemo(() => {
-    if (!isJpegDataSourceActive) {
-      return advancedPresets;
-    }
-
-    return advancedPresets.map(preset => {
-      const protocolId = preset?.commandOptions?.protocolId;
-      if (!protocolId || !advancedVolumeProtocolIds.has(protocolId)) {
-        return preset;
-      }
-
-      return {
-        ...preset,
-        disabled: true,
-      };
-    });
-  }, [advancedPresets, advancedVolumeProtocolIds, isJpegDataSourceActive]);
 
   // Unified selection handler that dispatches to the appropriate command
   const handleSelectionChange = useCallback(
     (commandOptions, isPreset) => {
       if (isPreset) {
         const protocolId = commandOptions?.protocolId;
-        if (
-          isJpegDataSourceActive &&
-          typeof protocolId === 'string' &&
-          advancedVolumeProtocolIds.has(protocolId)
-        ) {
-          uiNotificationService?.show?.({
-            title: 'Layout not supported for JPEG source',
-            message:
-              'MPR/3D layouts require volumetric pixel data. Use octet-stream/application-dicom datasource for these layouts.',
-            type: 'warning',
-            duration: 5000,
-          });
-          return;
-        }
         // Advanced preset selection
-        commandsManager.run({
+        const applied = commandsManager.run({
           commandName: 'setHangingProtocol',
           commandOptions,
         });
-        if (typeof protocolId === 'string' && protocolId) {
+        // Do not remember a layout that could not be applied.
+        if (applied !== false && typeof protocolId === 'string' && protocolId) {
           saveHangingProtocolChoice(
             {
               kind: 'protocol',
@@ -184,7 +133,7 @@ function ToolbarLayoutSelectorWithServices({
         // Common preset or custom grid selection
         commandsManager.run({
           commandName: 'setViewportGridLayout',
-          commandOptions,
+          commandOptions: { ...commandOptions, leaveVolumeLayout: true },
         });
         if (commandOptions?.numRows && commandOptions?.numCols) {
           saveHangingProtocolChoice(
@@ -198,13 +147,7 @@ function ToolbarLayoutSelectorWithServices({
         }
       }
     },
-    [
-      commandsManager,
-      isJpegDataSourceActive,
-      advancedVolumeProtocolIds,
-      uiNotificationService,
-      servicesManager,
-    ]
+    [commandsManager, servicesManager]
   );
 
   return (
@@ -237,9 +180,9 @@ function ToolbarLayoutSelectorWithServices({
                 </>
               )}
 
-              {advancedPresetsWithDataSourceGuard.length > 0 && (
+              {advancedPresets.length > 0 && (
                 <LayoutSelector.PresetSection title={t('Advanced')}>
-                  {advancedPresetsWithDataSourceGuard.map((preset, index) => (
+                  {advancedPresets.map((preset, index) => (
                     <LayoutSelector.Preset
                       key={`advanced-preset-${index}`}
                       title={preset.title}

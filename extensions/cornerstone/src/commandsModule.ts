@@ -53,6 +53,7 @@ import {
 } from './stores';
 import { toolNames } from './initCornerstoneTools';
 import CornerstoneViewportDownloadForm from './utils/CornerstoneViewportDownloadForm';
+import CurvedReformatView from './components/CurvedReformat/CurvedReformatView';
 import { updateSegmentBidirectionalStats } from './utils/updateSegmentationStats';
 import { generateSegmentationCSVReport } from './utils/generateSegmentationCSVReport';
 import { getUpdatedViewportsForSegmentation } from './utils/hydrationUtils';
@@ -1164,6 +1165,35 @@ function commandsModule({
       });
     },
     // capture viewport
+    /** Panoramic (dental) and straightened vessel views of the active CT / MR series. */
+    openCurvedReformat: () => {
+      const viewportId = viewportGridService.getActiveViewportId();
+      const displaySet = (viewportGridService.getDisplaySetsUIDsForViewport(viewportId) || [])
+        .map(uid => displaySetService.getDisplaySetByUID(uid))
+        .find(ds => ds?.isReconstructable);
+
+      if (!displaySet) {
+        uiNotificationService.show({
+          title: 'Curved view',
+          message: 'Select a CT or MR series with several slices first.',
+          type: 'warning',
+        });
+        return;
+      }
+
+      const dataSource = extensionManager.getActiveDataSource()[0];
+      const imageIds = displaySet.imageIds ?? dataSource.getImageIdsForDisplaySet(displaySet);
+
+      servicesManager.services.uiModalService.show({
+        content: CurvedReformatView,
+        contentProps: { imageIds },
+        title: `Curved view: ${displaySet.SeriesDescription || displaySet.Modality}`,
+        containerClassName: 'flex h-[92vh] w-[96vw] max-w-[96vw] flex-col',
+        // A stray click or key must not throw away the curve the user drew.
+        shouldCloseOnOverlayClick: false,
+        shouldCloseOnEsc: false,
+      });
+    },
     showDownloadViewportModal: () => {
       const { activeViewportId } = viewportGridService.getState();
 
@@ -2839,6 +2869,9 @@ function commandsModule({
     },
     jumpToImage: {
       commandFn: actions.jumpToImage,
+    },
+    openCurvedReformat: {
+      commandFn: actions.openCurvedReformat,
     },
     showDownloadViewportModal: {
       commandFn: actions.showDownloadViewportModal,

@@ -22,7 +22,10 @@ export default function isDisplaySetReconstructable(instances, appConfig) {
     const rows = toNumber(firstInstance.Rows);
     const columns = toNumber(firstInstance.Columns);
 
-    if (rows > appConfig.max3DTextureSize || columns > appConfig.max3DTextureSize) {
+    const slices = isMultiframe ? toNumber(firstInstance.NumberOfFrames) : instances.length;
+    const limit = appConfig.max3DTextureSize;
+
+    if (rows > limit || columns > limit || slices > limit) {
       return { value: false };
     }
   }

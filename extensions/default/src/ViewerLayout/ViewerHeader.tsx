@@ -25,6 +25,7 @@ import {
 } from '@ohif/core';
 import { Toolbar } from '../Toolbar/Toolbar';
 import { preserveQueryParameters } from '@ohif/app';
+import { saveHangingProtocolChoice } from '../utils/viewerLayoutPreferences';
 
 function getFirstStudyInstanceUidFromSearch(search: string): string | null {
   const q = new URLSearchParams(search);
@@ -318,11 +319,14 @@ function ViewerHeader({
   }
 
   const setMobileLayoutGrid = (numRows: number, numCols: number) => {
+    const options = { numRows, numCols, leaveVolumeLayout: true };
     try {
-      commandsManager.runCommand('setViewportGridLayout', { numRows, numCols });
+      commandsManager.runCommand('setViewportGridLayout', options);
+      // Remember it, so that a saved MPR / 3D choice is not applied again.
+      saveHangingProtocolChoice({ kind: 'grid', numRows, numCols }, servicesManager);
     } catch {
       try {
-        commandsManager.run('setViewportGridLayout', { numRows, numCols });
+        commandsManager.run('setViewportGridLayout', options);
       } catch {
         /* ignore */
       }

@@ -5,9 +5,7 @@ import {
   getPrimaryModality,
   getViewerLayoutSync,
   hasUrlHangingProtocolOverride,
-  isJpegDataSourceActive,
   isStudyReadyForHangingProtocol,
-  isVolumeProtocolId,
   loadViewerLayoutFromApi,
   mergeAndSaveViewerLayout,
   isViewerLayoutHydrated,
@@ -46,9 +44,6 @@ export default function useViewerLayoutPersistence({ servicesManager, commandsMa
         return false;
       }
       if (saved.kind === 'protocol') {
-        if (isJpegDataSourceActive() && isVolumeProtocolId(saved.protocolId)) {
-          return false;
-        }
         restoringHpRef.current = true;
         try {
           const activeStudyUID = getActiveStudyUID(servicesManager);

@@ -3,6 +3,7 @@ import { Types, DicomMetadataStore, utils } from '@ohif/core';
 import { ContextMenuController } from './CustomizableContextMenu';
 import DicomTagBrowser from './DicomTagBrowser/DicomTagBrowser';
 import reuseCachedLayouts from './utils/reuseCachedLayouts';
+import { isRenderedJpegDisplaySet, isVolumeProtocolId } from './utils/volumeProtocols';
 import {
   configureViewportForLayerAddition,
   configureViewportForLayerRemoval,
@@ -415,38 +416,6 @@ const commandsModule = ({
       reset = false,
       silent = false,
     }: HangingProtocolParams): boolean => {
-      const isVolumeLikeProtocol =
-        typeof protocolId === 'string' &&
-        ['mpr', 'axial-primary', '3d-four-up', '3d-main', '3d-only', '3d-primary'].includes(
-          protocolId
-        );
-      const activeDataSource = extensionManager.getActiveDataSource?.()?.[0] as
-        | { name?: string; sourceName?: string }
-        | undefined;
-      const activeDataSourceName = (
-        activeDataSource?.name ||
-        activeDataSource?.sourceName ||
-        ''
-      ).toLowerCase();
-      const isJpegDataSourceActive =
-        activeDataSourceName === 'localviewer-image-jpeg' ||
-        (typeof window !== 'undefined' &&
-          (window.location?.pathname?.includes('/localviewer-image-jpeg') ||
-            (new URLSearchParams(window.location?.search || '')
-              .get('datasources')
-              ?.toLowerCase() === 'localviewer-image-jpeg')));
-
-      if (isJpegDataSourceActive && isVolumeLikeProtocol) {
-        uiNotificationService.show({
-          title: 'Layout not supported for JPEG source',
-          message:
-            'MPR/3D layouts require volumetric pixel data. Switch datasource to octet-stream/application-dicom.',
-          type: 'warning',
-          duration: 5000,
-        });
-        return false;
-      }
-
       const toUseStudyInstanceUID = activeStudyUID || StudyInstanceUID;
       try {
         // Stores in the state the display set selector id to displaySetUID mapping
@@ -459,7 +428,7 @@ const commandsModule = ({
         }
         reuseCachedLayouts(state, hangingProtocolService);
         const { hangingProtocolStageIndexMap } = useHangingProtocolStageIndexStore.getState();
-        const { displaySetSelectorMap } = useDisplaySetSelectorStore.getState();
+        let { displaySetSelectorMap } = useDisplaySetSelectorStore.getState();
 
         if (!protocolId) {
           // Reuse the previous protocol id, and optionally stage
@@ -471,6 +440,38 @@ const commandsModule = ({
           // Re-set the same stage as was previously used
           const hangingId = `${toUseStudyInstanceUID || hpInfo.activeStudyUID}:${protocolId}`;
           stageIndex = hangingProtocolStageIndexMap[hangingId]?.stageIndex;
+        }
+
+        if (isVolumeProtocolId(protocolId)) {
+          const studyUID = toUseStudyInstanceUID || hpInfo.activeStudyUID;
+          const selectorKey = `${studyUID}:activeDisplaySet:0`;
+          const selectedUID = displaySetSelectorMap[selectorKey]?.[0];
+          const selected = selectedUID && displaySetService.getDisplaySetByUID(selectedUID);
+          const source = selected?.isReconstructable
+            ? selected
+            : displaySetService
+                .getActiveDisplaySets()
+                .find(ds => ds.StudyInstanceUID === studyUID && ds.isReconstructable);
+
+          if (isRenderedJpegDisplaySet(extensionManager.getActiveDataSource()?.[0], source)) {
+            if (!silent) {
+              uiNotificationService.show({
+                title: 'Layout not available for preview images',
+                message:
+                  'MPR and 3D need the original DICOM pixel data. Open the study with a full DICOM data source.',
+                type: 'warning',
+                duration: 5000,
+              });
+            }
+            return false;
+          }
+
+          // A series that cannot be reconstructed (e.g. a topogram) is selected: let the
+          // protocol pick one that can.
+          if (selected && !selected.isOverlayDisplaySet && !selected.isReconstructable) {
+            const { [selectorKey]: _unused, ...rest } = displaySetSelectorMap;
+            displaySetSelectorMap = rest;
+          }
         }
 
         const useStageIdx =
@@ -605,7 +606,13 @@ const commandsModule = ({
     /**
      * Changes the viewport grid layout in terms of the MxN layout.
      */
-    setViewportGridLayout: ({ numRows, numCols, isHangingProtocolLayout = false }) => {
+    setViewportGridLayout: ({
+      numRows,
+      numCols,
+      isHangingProtocolLayout = false,
+      // Set by the layout menus: a plain grid picked there means "back to normal images".
+      leaveVolumeLayout = false,
+    }) => {
       const { protocol } = hangingProtocolService.getActiveProtocol();
       const onLayoutChange = protocol.callbacks?.onLayoutChange;
       if (commandsManager.run(onLayoutChange, { numRows, numCols }) === false) {
@@ -634,7 +641,44 @@ const commandsModule = ({
         });
       };
       // Need to finish any work in the callback
-      window.setTimeout(completeLayout, 0);
+      const scheduleLayout = () => window.setTimeout(completeLayout, 0);
+
+      if (!leaveVolumeLayout || !isVolumeProtocolId(hangingProtocolService.getState().protocolId)) {
+        scheduleLayout();
+        return;
+      }
+
+      // From MPR or 3D, first go back to the normal image protocol, keeping the series.
+      const before = viewportGridService.getState();
+      const seriesToKeep = before.viewports.get(before.activeViewportId)?.displaySetInstanceUIDs?.[0];
+      // The tile positions still hold the MPR / 3D views; a larger grid would reuse them.
+      useViewportsByPositionStore.getState().clearViewportsByPosition();
+      // The protocol applies its own grid first, asynchronously; the requested one follows.
+      const { unsubscribe } = viewportGridService.subscribe(
+        viewportGridService.EVENTS.LAYOUT_CHANGED,
+        () => {
+          unsubscribe();
+          window.setTimeout(async () => {
+            // Before the other tiles are filled, so that none of them repeats this series.
+            if (seriesToKeep) {
+              await viewportGridService.setDisplaySetsForViewports([
+                {
+                  viewportId: viewportGridService.getActiveViewportId(),
+                  displaySetInstanceUIDs: [seriesToKeep],
+                },
+              ]);
+            }
+            scheduleLayout();
+          }, 0);
+        }
+      );
+      try {
+        hangingProtocolService.setProtocol('default');
+      } catch (error) {
+        unsubscribe();
+        console.warn('[setViewportGridLayout] could not leave the MPR / 3D layout', error);
+        scheduleLayout();
+      }
     },
 
     toggleOneUp() {

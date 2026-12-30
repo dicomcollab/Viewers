@@ -7,6 +7,7 @@
  */
 
 import { isUsFrameDistributionEnabled } from './usFrameDistributionStore';
+import { isVolumeProtocolId } from './volumeProtocols';
 
 export const DEFAULT_VIEWER_LAYOUT = {
   version: 1,
@@ -42,15 +43,6 @@ const SINGLE_INSTANCE_PROTOCOL = {
   protocolId: 'allModality1x1',
   stageId: '1x1',
 };
-
-const VOLUME_PROTOCOL_IDS = new Set([
-  'mpr',
-  'axial-primary',
-  '3d-four-up',
-  '3d-main',
-  '3d-only',
-  '3d-primary',
-]);
 
 /** Reports/overlays, not viewport image series. OT/SC secondary capture is viewable. */
 const NON_IMAGE_MODALITIES = new Set(['SR', 'PR', 'SEG', 'KO', 'DOC', 'SM']);
@@ -664,20 +656,7 @@ export function hasUrlHangingProtocolOverride() {
   }
 }
 
-export function isJpegDataSourceActive() {
-  try {
-    const path = window.location?.pathname ?? '';
-    const params = new URLSearchParams(window.location.search);
-    const ds = (params.get('datasources') || '').toLowerCase();
-    return path.includes('/localviewer-image-jpeg') || ds === 'localviewer-image-jpeg';
-  } catch {
-    return false;
-  }
-}
-
-export function isVolumeProtocolId(protocolId) {
-  return typeof protocolId === 'string' && VOLUME_PROTOCOL_IDS.has(protocolId);
-}
+export { isVolumeProtocolId };
 
 export function getHangingProtocolService(servicesManager) {
   return servicesManager?.services?.hangingProtocolService || null;
@@ -797,16 +776,23 @@ export function resolveHangingProtocolToApply(layout, modality, servicesManager)
     frameDistOn = false;
   }
 
-  const imageCount = getImageDisplaySetCount(servicesManager);
-  if (imageCount <= 1 && !frameDistOn) {
-    return SINGLE_INSTANCE_PROTOCOL;
-  }
-
-  if (!isPersistViewerLayoutEnabled()) {
+  // An MPR / 3D / frame view layout the user is looking at stays as it is.
+  const currentProtocolId = getHangingProtocolService(servicesManager)?.getState?.()?.protocolId;
+  if (isVolumeProtocolId(currentProtocolId) || currentProtocolId === '@ohif/frameView') {
     return null;
   }
 
-  const saved = getSavedHangingProtocol(layout, modality);
+  const saved = isPersistViewerLayoutEnabled() ? getSavedHangingProtocol(layout, modality) : null;
+  const imageCount = getImageDisplaySetCount(servicesManager);
+  if (imageCount <= 1 && !frameDistOn) {
+    // One CT / MR series can still open in the saved MPR / 3D layout.
+    const opensAsVolume =
+      saved?.kind === 'protocol' &&
+      isVolumeProtocolId(saved.protocolId) &&
+      displaySets.some(ds => ds?.isReconstructable);
+    return opensAsVolume ? saved : SINGLE_INSTANCE_PROTOCOL;
+  }
+
   if (!saved) {
     return null;
   }
