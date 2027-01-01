@@ -835,6 +835,7 @@ function commandsModule({
         uiDialogService,
         labelConfig,
         renderContent,
+        initialLabel: data?.data?.label,
       });
       callback?.(value);
     },

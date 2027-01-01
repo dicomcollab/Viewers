@@ -66,6 +66,12 @@ function MobileToolsSheet({
     commandsManager.run('addKeyImage');
   };
 
+  const captureArea = () => {
+    // The sheet covers the viewport, so close it before selecting.
+    onClose?.();
+    window.setTimeout(() => commandsManager.run('captureKeyImageRegion'), 300);
+  };
+
   const jumpToMeasurement = (m: any) => {
     try {
       const uid = m?.displaySetInstanceUID || m?.referenceDisplaySetUID;
@@ -117,6 +123,13 @@ function MobileToolsSheet({
 
       {tab === 'keyImages' ? (
         <div className="ohif-mobile-tools-sheet__body">
+          <button
+            type="button"
+            className="ohif-mobile-tools-sheet__cta"
+            onClick={captureArea}
+          >
+            Capture area
+          </button>
           {!keyImages.length ? (
             <div className="ohif-mobile-tools-sheet__empty">
               <p>No key images yet.</p>

@@ -28,6 +28,8 @@
     "start": "yarn run dev"
   },
   "peerDependencies": {
+    "@cornerstonejs/core": "^4.0.0",
+    "@cornerstonejs/tools": "^4.0.0",
     "@ohif/core": "3.12.0-beta.85",
     "@ohif/extension-cornerstone": "3.12.0-beta.85",
     "react": "18.3.1"

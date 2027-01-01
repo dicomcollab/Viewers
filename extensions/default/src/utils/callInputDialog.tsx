@@ -92,6 +92,7 @@ export async function callInputDialogAutoComplete({
   labelConfig,
   renderContent = LabellingFlow,
   element,
+  initialLabel = undefined,
 }) {
   const exclusive = labelConfig ? labelConfig.exclusive : false;
   const dropDownItems = labelConfig ? labelConfig.items : [];
@@ -116,6 +117,7 @@ export async function callInputDialogAutoComplete({
         componentClassName: {},
         labelData: dropDownItems,
         exclusive: exclusive,
+        initialLabel,
       },
     });
   });

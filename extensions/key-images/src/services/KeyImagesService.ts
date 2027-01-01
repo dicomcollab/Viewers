@@ -2,6 +2,7 @@ import { PubSubService } from '@ohif/core';
 import type { KeyImageItem } from '../types';
 import { fetchKeyImagesForStudy } from '../utils/keyImagesApi';
 import { postKeyImagesChangedToRis } from '../utils/postKeyImagesChangedToRis';
+import { isRegionKeyImage } from '../utils/regionKeyImage';
 
 export type { KeyImageItem } from '../types';
 
@@ -85,6 +86,11 @@ export default class KeyImagesService extends PubSubService {
       : this._keyImages;
 
     return candidates.find(item => {
+      // A captured area does not count as having saved the whole image.
+      if (isRegionKeyImage(item)) {
+        return false;
+      }
+
       if (imageId && item.imageId === imageId) {
         return true;
       }

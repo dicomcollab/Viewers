@@ -51,6 +51,13 @@ const toolbarButtons: Button[] = [
     },
   },
   {
+    id: 'KeyImageTools',
+    uiType: 'ohif.toolButtonList',
+    props: {
+      buttonSection: true,
+    },
+  },
+  {
     id: 'MoreTools',
     uiType: 'ohif.toolButtonList',
     props: {
@@ -796,9 +803,27 @@ const toolbarButtons: Button[] = [
     uiType: 'ohif.toolButton',
     props: {
       icon: 'tool-capture',
-      label: 'Add Key Image',
-      tooltip: 'Add current image to Key Images',
+      label: 'Key Image (whole image)',
+      tooltip: 'Save the whole current image as a key image',
       commands: 'addKeyImage',
+      evaluate: [
+        'evaluate.action',
+        'evaluate.addKeyImage',
+        {
+          name: 'evaluate.viewport.supported',
+          unsupportedViewportTypes: ['video', 'wholeSlide'],
+        },
+      ],
+    },
+  },
+  {
+    id: 'CaptureKeyImageRegion',
+    uiType: 'ohif.toolButton',
+    props: {
+      icon: 'tool-key-image-region',
+      label: 'Capture Area (select part)',
+      tooltip: 'Drag to select an area and save it as a key image',
+      commands: 'captureKeyImageRegion',
       evaluate: [
         'evaluate.action',
         'evaluate.addKeyImage',

@@ -1,3 +1,4 @@
+import { ToolGroupManager } from '@cornerstonejs/tools';
 import { getActiveStudyInstanceUID } from './utils/getActiveStudyInstanceUID';
 import { getKeyImagesAuthHeader } from './utils/getKeyImagesAuthHeader';
 import { deleteKeyImageFromRis, uploadKeyImagesToRis } from './utils/keyImagesApi';
@@ -6,13 +7,19 @@ import {
   resolveKeyImageNavigationTarget,
   resolveKeyImageViewportContext,
 } from './utils/resolveKeyImageViewportContext';
+import { REGION_KEY_IMAGE_ID_PREFIX } from './utils/regionKeyImage';
+import { cancelViewportRegionSelection, selectViewportRegion } from './utils/selectViewportRegion';
+import { cropSnapshot, snapshotViewport } from './utils/viewportRegion';
+import { showLabelsOnShapes } from './labels/showLabelsOnShapes';
 
 function refreshAddKeyImageToolbar(servicesManager, viewportId?: string) {
   const { toolbarService } = servicesManager.services;
-  toolbarService?.refreshToolbarState?.({
-    viewportId,
-    itemId: 'AddKeyImage',
-  });
+  ['AddKeyImage', 'CaptureKeyImageRegion'].forEach(itemId =>
+    toolbarService?.refreshToolbarState?.({
+      viewportId,
+      itemId,
+    })
+  );
 }
 
 function getCommandsModule({ servicesManager, commandsManager, extensionManager }) {
@@ -27,7 +34,135 @@ function getCommandsModule({ servicesManager, commandsManager, extensionManager 
     keyImagesService: any;
   };
 
+  const showAddInProgress = () =>
+    uiNotificationService.show({
+      title: 'Key Images',
+      message: 'Adding key image, please wait...',
+      type: 'info',
+      id: 'key-images-add-in-progress',
+      allowDuplicates: false,
+      deduplicationInterval: 2000,
+    });
+
+  /** Checks shared by both ways of adding a key image. Returns null after notifying. */
+  const prepareKeyImageTarget = () => {
+    const { activeViewportId } = viewportGridService.getState();
+    if (!activeViewportId) {
+      return null;
+    }
+
+    if (keyImagesService.isAddingKeyImage()) {
+      showAddInProgress();
+      return null;
+    }
+
+    const viewport = cornerstoneViewportService.getCornerstoneViewport(activeViewportId);
+    if (!viewport) {
+      uiNotificationService.show({
+        title: 'Key Images',
+        message: 'No active cornerstone viewport found.',
+        type: 'error',
+      });
+      return null;
+    }
+
+    const context = resolveKeyImageViewportContext({
+      servicesManager,
+      activeViewportId,
+      viewport,
+    });
+
+    if (!context.studyInstanceUID) {
+      uiNotificationService.show({
+        title: 'Key Images',
+        message: 'No active study selected. Open a study before adding key images.',
+        type: 'warning',
+      });
+      return null;
+    }
+
+    const authHeaders = getKeyImagesAuthHeader(
+      typeof window !== 'undefined' ? window.config : undefined
+    );
+    if (!authHeaders?.Authorization && !authHeaders?.token) {
+      uiNotificationService.show({
+        title: 'Key Images',
+        message:
+          'Missing API credentials. Sign in to RIS or open the viewer from an authenticated session.',
+        type: 'error',
+      });
+      return null;
+    }
+
+    return { activeViewportId, viewport, context };
+  };
+
+  const saveKeyImage = async ({ activeViewportId, context, idPrefix, getImage }) => {
+    const {
+      imageId,
+      imageIndex,
+      studyInstanceUID,
+      seriesInstanceUID,
+      sopInstanceUID,
+      frameNumber,
+    } = context;
+
+    keyImagesService.setAddingKeyImage(true);
+    refreshAddKeyImageToolbar(servicesManager, activeViewportId);
+
+    const addPromise = (async () => {
+      const { dataUrl, blob } = await getImage();
+
+      const measurements = measurementService.getMeasurements(
+        m =>
+          (imageId && m.referencedImageId === imageId) ||
+          (sopInstanceUID && m.SOPInstanceUID === sopInstanceUID)
+      );
+
+      const pendingKeyImage = {
+        id: `${idPrefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        imageId,
+        imageIndex,
+        viewportId: activeViewportId,
+        studyInstanceUID,
+        seriesInstanceUID,
+        sopInstanceUID,
+        frameNumber,
+        createdAt: Date.now(),
+        dataUrl,
+        blob,
+        measurements,
+      };
+
+      await uploadKeyImagesToRis([pendingKeyImage], extensionManager);
+      await keyImagesService.loadKeyImagesForStudy(studyInstanceUID);
+    })();
+
+    try {
+      uiNotificationService.show({
+        title: 'Key Images',
+        message: 'Saving key image...',
+        promise: addPromise,
+        promiseMessages: {
+          loading: 'Saving key image to RIS...',
+          success: 'Key image saved.',
+          error: 'Failed to save key image.',
+        },
+        id: 'key-images-add',
+        allowDuplicates: false,
+      });
+
+      await addPromise;
+    } finally {
+      keyImagesService.setAddingKeyImage(false);
+      refreshAddKeyImageToolbar(servicesManager, activeViewportId);
+    }
+  };
+
   const actions = {
+    /** Call after the mode has created its tool groups. */
+    showLabelsOnShapes: () => showLabelsOnShapes(ToolGroupManager.getAllToolGroups()),
+
     loadKeyImages: async ({ studyInstanceUID } = {}) => {
       const activeStudyUID = studyInstanceUID || getActiveStudyInstanceUID(servicesManager);
       if (!activeStudyUID) {
@@ -53,69 +188,13 @@ function getCommandsModule({ servicesManager, commandsManager, extensionManager 
     },
 
     addKeyImage: async () => {
-      const { activeViewportId } = viewportGridService.getState();
-      if (!activeViewportId) {
+      const target = prepareKeyImageTarget();
+      if (!target) {
         return;
       }
 
-      if (keyImagesService.isAddingKeyImage()) {
-        uiNotificationService.show({
-          title: 'Key Images',
-          message: 'Adding key image, please wait...',
-          type: 'info',
-          id: 'key-images-add-in-progress',
-          allowDuplicates: false,
-          deduplicationInterval: 2000,
-        });
-        return;
-      }
-
-      const viewport = cornerstoneViewportService.getCornerstoneViewport(activeViewportId);
-      if (!viewport) {
-        uiNotificationService.show({
-          title: 'Key Images',
-          message: 'No active cornerstone viewport found.',
-          type: 'error',
-        });
-        return;
-      }
-
-      const context = resolveKeyImageViewportContext({
-        servicesManager,
-        activeViewportId,
-        viewport,
-      });
-
-      const {
-        imageId,
-        imageIndex,
-        studyInstanceUID,
-        seriesInstanceUID,
-        sopInstanceUID,
-        frameNumber,
-      } = context;
-
-      if (!studyInstanceUID) {
-        uiNotificationService.show({
-          title: 'Key Images',
-          message: 'No active study selected. Open a study before adding key images.',
-          type: 'warning',
-        });
-        return;
-      }
-
-      const authHeaders = getKeyImagesAuthHeader(
-        typeof window !== 'undefined' ? window.config : undefined
-      );
-      if (!authHeaders?.Authorization && !authHeaders?.token) {
-        uiNotificationService.show({
-          title: 'Key Images',
-          message:
-            'Missing API credentials. Sign in to RIS or open the viewer from an authenticated session.',
-          type: 'error',
-        });
-        return;
-      }
+      const { activeViewportId, context } = target;
+      const { imageId, studyInstanceUID, sopInstanceUID, frameNumber } = context;
 
       if (!keyImagesService.hasLoadedKeyImagesForStudy(studyInstanceUID)) {
         try {
@@ -149,61 +228,62 @@ function getCommandsModule({ servicesManager, commandsManager, extensionManager 
         return;
       }
 
-      keyImagesService.setAddingKeyImage(true);
-      refreshAddKeyImageToolbar(servicesManager, activeViewportId);
+      await saveKeyImage({
+        activeViewportId,
+        context,
+        idPrefix: 'key-image',
+        getImage: () =>
+          captureKeyImage({
+            imageId,
+            activeViewportId,
+            cornerstoneViewportService,
+            extensionManager,
+          }),
+      });
+    },
 
-      const addPromise = (async () => {
-        const { dataUrl, blob } = await captureKeyImage({
-          imageId,
-          activeViewportId,
-          cornerstoneViewportService,
-          extensionManager,
-        });
+    /** Lets the user drag over part of the viewport and saves that part, with annotations. */
+    captureKeyImageRegion: async () => {
+      cancelViewportRegionSelection();
 
-        const measurements = measurementService.getMeasurements(
-          m =>
-            (imageId && m.referencedImageId === imageId) ||
-            (sopInstanceUID && m.SOPInstanceUID === sopInstanceUID)
-        );
+      const target = prepareKeyImageTarget();
+      if (!target) {
+        return;
+      }
 
-        const pendingKeyImage = {
-          id: `key-image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          imageId,
-          imageIndex,
-          viewportId: activeViewportId,
-          studyInstanceUID,
-          seriesInstanceUID,
-          sopInstanceUID,
-          frameNumber,
-          createdAt: Date.now(),
-          dataUrl,
-          blob,
-          measurements,
-        };
+      const { activeViewportId, viewport, context } = target;
 
-        await uploadKeyImagesToRis([pendingKeyImage], extensionManager);
-        await keyImagesService.loadKeyImagesForStudy(studyInstanceUID);
-      })();
-
+      let image;
       try {
+        // Frozen now, in the same tick as `context`, so both describe the same frame.
+        const snapshot = await snapshotViewport(viewport.element);
+        const rect = await selectViewportRegion(viewport.element, snapshot);
+        if (!rect) {
+          return;
+        }
+        image = await cropSnapshot(snapshot, rect);
+      } catch (error) {
+        console.error('Key image area capture failed', error);
         uiNotificationService.show({
           title: 'Key Images',
-          message: 'Saving key image...',
-          promise: addPromise,
-          promiseMessages: {
-            loading: 'Saving key image to RIS...',
-            success: 'Key image saved.',
-            error: 'Failed to save key image.',
-          },
-          id: 'key-images-add',
-          allowDuplicates: false,
+          message: 'Could not capture the selected area.',
+          type: 'error',
         });
-
-        await addPromise;
-      } finally {
-        keyImagesService.setAddingKeyImage(false);
-        refreshAddKeyImageToolbar(servicesManager, activeViewportId);
+        return;
       }
+
+      // The full-image button may have been used while the area was being selected.
+      if (keyImagesService.isAddingKeyImage()) {
+        showAddInProgress();
+        return;
+      }
+
+      await saveKeyImage({
+        activeViewportId,
+        context,
+        idPrefix: REGION_KEY_IMAGE_ID_PREFIX,
+        getImage: async () => image,
+      });
     },
 
     removeKeyImage: async ({ keyImageId }) => {
@@ -360,11 +440,17 @@ function getCommandsModule({ servicesManager, commandsManager, extensionManager 
   };
 
   const definitions = {
+    showLabelsOnShapes: {
+      commandFn: actions.showLabelsOnShapes,
+    },
     loadKeyImages: {
       commandFn: actions.loadKeyImages,
     },
     addKeyImage: {
       commandFn: actions.addKeyImage,
+    },
+    captureKeyImageRegion: {
+      commandFn: actions.captureKeyImageRegion,
     },
     removeKeyImage: {
       commandFn: actions.removeKeyImage,

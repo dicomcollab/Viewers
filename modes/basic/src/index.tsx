@@ -143,6 +143,12 @@ export function onModeEnter({
   // Init Default and SR ToolGroups (customizationService provides mouse bindings from preferences/cookies)
   initToolGroups(extensionManager, toolGroupService, commandsManager, customizationService);
 
+  // Name drawn shapes, and show the name on the image (and so in key images).
+  commandsManager.run('showLabelsOnShapes');
+  customizationService.setCustomizations([
+    '@ohif/extension-key-images.customizationModule.findingLabels',
+  ]);
+
   toolbarService.register(this.toolbarButtons);
 
   // Detect iframe mode
@@ -298,7 +304,7 @@ export const toolbarSections = {
     'Crosshairs',
     'TrackballRotate',
     '|',
-    'AddKeyImage',
+    'KeyImageTools',
     'DownloadStudy',
     'Reset',
     'MoreTools',
@@ -331,6 +337,9 @@ export const toolbarSections = {
   ZoomTools: ['ZoomIn', 'Zoom', 'Magnify', 'ZoomOut'],
 
   RotateTools: ['DynamicRotateAction', 'rotate-left', 'flipHorizontal', 'flipVertical'],
+
+  // First entry is the button's main click: the whole image, as before.
+  KeyImageTools: ['AddKeyImage', 'CaptureKeyImageRegion'],
 
   MeasurementTools: [
     'Length',
@@ -427,6 +436,7 @@ export const mobileToolbarSections = {
     'flipHorizontal',
     'flipVertical',
     'Capture',
+    'CaptureKeyImageRegion',
     'DownloadStudy',
     'invert',
     'Magnify',
@@ -462,7 +472,7 @@ export const iframeToolbarSections = {
     'Crosshairs',
     'Reset',
     '|',
-    'AddKeyImage',
+    'KeyImageTools',
     'DownloadStudy',
     'MoreTools',
   ],
@@ -494,6 +504,8 @@ export const iframeToolbarSections = {
   ZoomTools: ['ZoomIn', 'Zoom', 'Magnify', 'ZoomOut'],
 
   RotateTools: ['rotate-right', 'rotate-left', 'flipHorizontal', 'flipVertical'],
+
+  KeyImageTools: ['AddKeyImage', 'CaptureKeyImageRegion'],
 
   MeasurementTools: [
     'Length',

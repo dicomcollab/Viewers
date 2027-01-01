@@ -41,6 +41,7 @@ import PinFill from './Sources/PinFill';
 import Plus from './Sources/Plus';
 import ToolZoomIn from './Sources/ToolZoomIn';
 import ToolKeyImage from './Sources/ToolKeyImage';
+import ToolKeyImageRegion from './Sources/ToolKeyImageRegion';
 import ToolZoomOut from './Sources/ToolZoomOut';
 import PowerOff from './Sources/PowerOff';
 import Redo from './Sources/Redo';
@@ -759,6 +760,7 @@ export const Icons = {
   'tool-zoom-in': (props: IconProps) => ToolZoomIn(props),
   'tool-zoom-out': (props: IconProps) => ToolZoomOut(props),
   'tool-key-image': (props: IconProps) => ToolKeyImage(props),
+  'tool-key-image-region': (props: IconProps) => ToolKeyImageRegion(props),
   'tool-layout': (props: IconProps) => ToolLayout(props),
   'icon-transferring': (props: IconProps) => IconTransferring(props),
   'icon-alert-small': (props: IconProps) => Alert(props),
